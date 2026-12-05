@@ -1,0 +1,192 @@
+#include <Arduino.h>
+#include <USBHost.h>
+#include <USBHostHIDKeyboard.h>
+#include <USBHostHIDMouse.h>
+#include <USBHostHID.h>
+#include <tusb.h>
+#include <host/hcd.h>
+#include "KeyboardState.h"
+#include "MouseInput.h"
+#include "WireLink.h"
+
+constexpr size_t KeyboardSlots = 4;
+USBHostHIDKeyboard keyboards[KeyboardSlots];
+pm::KeyboardReport keyboardStates[KeyboardSlots] = {};
+MouseInput mouse;
+pm::Reader pcReader, boardReader;
+HardwareSerial &boardUart = Serial1;
+uint8_t keys[7] = {}, mouseButtons = 0;
+uint32_t lastPc = 0, lastMode = 0, lastSnapshot = 0;
+bool pcMode = false, hostReady = false;
+bool hadKeyboard[KeyboardSlots] = {};
+bool hadAnyKeyboard = false, hadMouse = false;
+uint32_t keyboardReports = 0, mouseReports = 0;
+uint32_t keyboardSlotReports[KeyboardSlots] = {};
+
+struct UsbProbe {
+  uint16_t vid, pid;
+  uint8_t deviceClass, configsSeen, interfaces, upstreamHub, upstreamPort;
+  bool seen;
+};
+// TinyUSB assigns hub addresses above the normal device address range.
+UsbProbe usbProbes[CFG_TUH_DEVICE_MAX + CFG_TUH_HUB + 1] = {};
+uint32_t usbAttaches = 0, usbRemoves = 0;
+
+extern "C" void IRAM_ATTR tuh_event_hook_cb(uint8_t, uint32_t eventId, bool) {
+  if (eventId == HCD_EVENT_DEVICE_ATTACH) __atomic_fetch_add(&usbAttaches, 1, __ATOMIC_RELAXED);
+  if (eventId == HCD_EVENT_DEVICE_REMOVE) __atomic_fetch_add(&usbRemoves, 1, __ATOMIC_RELAXED);
+}
+
+extern "C" void tuh_enum_descriptor_device_cb(uint8_t address, const tusb_desc_device_t *desc) {
+  if (address >= sizeof(usbProbes) / sizeof(usbProbes[0])) return;
+  tuh_bus_info_t bus = {};
+  tuh_bus_info_get(address, &bus);
+  usbProbes[address] = {desc->idVendor, desc->idProduct, desc->bDeviceClass,
+                        0, 0, bus.hub_addr, bus.hub_port, true};
+}
+
+extern "C" bool tuh_enum_descriptor_configuration_cb(uint8_t address, uint8_t,
+                                                     const tusb_desc_configuration_t *desc) {
+  if (address < sizeof(usbProbes) / sizeof(usbProbes[0])) {
+    ++usbProbes[address].configsSeen;
+    usbProbes[address].interfaces = desc->bNumInterfaces;
+  }
+  return true;
+}
+
+void reportStatus() {
+  mouse.printProbe();
+  Serial.printf("PM1 mode=%s host=%s keyboard=%u mouse=%u key_reports=%lu mouse_reports=%lu\n",
+                pcMode ? "PC" : "LOCAL", hostReady ? "OK" : "FAIL",
+                unsigned(hadAnyKeyboard), unsigned(hadMouse),
+                static_cast<unsigned long>(keyboardReports), static_cast<unsigned long>(mouseReports));
+  Serial.printf("PM1 USB attach=%lu remove=%lu\n",
+                static_cast<unsigned long>(__atomic_load_n(&usbAttaches, __ATOMIC_RELAXED)),
+                static_cast<unsigned long>(__atomic_load_n(&usbRemoves, __ATOMIC_RELAXED)));
+  for (size_t i = 0; i < KeyboardSlots; ++i) {
+    Serial.printf("PM1 KBD slot=%u mounted=%u addr=%u index=%u reports=%lu modifiers=%02x keys=%02x,%02x,%02x,%02x,%02x,%02x\n",
+                  unsigned(i), unsigned(keyboards[i].mounted()), unsigned(keyboards[i].devAddr()),
+                  unsigned(keyboards[i].interfaceIndex()), static_cast<unsigned long>(keyboardSlotReports[i]),
+                  unsigned(keyboardStates[i].modifiers), unsigned(keyboardStates[i].codes[0]),
+                  unsigned(keyboardStates[i].codes[1]), unsigned(keyboardStates[i].codes[2]),
+                  unsigned(keyboardStates[i].codes[3]), unsigned(keyboardStates[i].codes[4]),
+                  unsigned(keyboardStates[i].codes[5]));
+  }
+  for (uint8_t address = 1; address < sizeof(usbProbes) / sizeof(usbProbes[0]); ++address) {
+    const UsbProbe &probe = usbProbes[address];
+    if (!probe.seen && !probe.configsSeen) continue;
+    const bool mounted = tuh_mounted(address);
+    const unsigned hidCount = mounted && address <= CFG_TUH_DEVICE_MAX ? tuh_hid_itf_get_count(address) : 0;
+    Serial.printf("PM1 USB addr=%u parent=%u port=%u descriptor=%u vid=%04x pid=%04x class=%02x cfg=%u ifaces=%u mounted=%u hid=%u\n",
+                  unsigned(address), unsigned(probe.upstreamHub), unsigned(probe.upstreamPort),
+                  unsigned(probe.seen), unsigned(probe.vid), unsigned(probe.pid), unsigned(probe.deviceClass),
+                  unsigned(probe.configsSeen), unsigned(probe.interfaces), unsigned(mounted), hidCount);
+    for (uint8_t i = 0; i < hidCount; ++i) {
+      Serial.printf("PM1 USB HID addr=%u index=%u protocol=%u\n",
+                    unsigned(address), unsigned(i), unsigned(tuh_hid_interface_protocol(address, i)));
+    }
+  }
+}
+
+void sendKeyboard() { pm::send(boardUart, pm::Keyboard, keys, sizeof(keys)); }
+void sendMouse(int16_t x, int16_t y) {
+  uint8_t msg[5] = {mouseButtons};
+  pm::put16(msg + 1, x); pm::put16(msg + 3, y);
+  pm::send(boardUart, pm::Mouse, msg, sizeof(msg));
+}
+
+void onKeys(uint8_t modifiers, const uint8_t codes[6], void *arg) {
+  ++keyboardReports;
+  auto *state = static_cast<pm::KeyboardReport *>(arg);
+  ++keyboardSlotReports[state - keyboardStates];
+  state->modifiers = modifiers;
+  memcpy(state->codes, codes, sizeof(state->codes));
+  const pm::KeyboardReport merged = pm::mergeKeyboardReports(keyboardStates);
+  keys[0] = merged.modifiers;
+  memcpy(keys + 1, merged.codes, sizeof(merged.codes));
+  if (!pcMode) sendKeyboard();
+}
+
+void onMouse(int16_t x, int16_t y, uint8_t buttons, int8_t wheel, void *) {
+  ++mouseReports;
+  bool changed = mouseButtons != buttons;
+  mouseButtons = buttons;
+  if (!pcMode && (changed || x || y)) sendMouse(x, y);
+  mouse.clear();
+}
+
+void setup() {
+  Serial.setRxBufferSize(2048);
+  Serial.begin(pm::PcBaud);
+  boardUart.setRxBufferSize(2048);
+  boardUart.begin(pm::LinkBaud, SERIAL_8N1, pm::Rx, pm::Tx);
+  for (size_t i = 0; i < KeyboardSlots; ++i) {
+    USBHostHID.addDevice(&keyboards[i]);
+    // Some keyboards/hubs freeze when the host writes Caps/Num/Scroll LED state.
+    // Keep lock-key input reports enabled, but never send automatic LED output reports.
+    keyboards[i].setLockHandling(false);
+    keyboards[i].setNotifyOnChangeOnly(true);
+    keyboards[i].setReportCallback(onKeys, &keyboardStates[i]);
+  }
+  mouse.registerWithHost();
+  mouse.setReportCallback(onMouse, nullptr);
+  hostReady = USBHost.begin();
+}
+
+void loop() {
+  pcReader.read(Serial, [](uint8_t type, const uint8_t *data, size_t n) {
+    if (type == pm::PC && n == 0) {
+      lastPc = millis();
+      if (!pcMode) pm::send(boardUart, pm::PC);
+      pcMode = true;
+    } else if (type == 'D' && n == 0 && !pcMode) {
+      reportStatus();
+    } else if (pcMode && ((type == pm::Touch && n == 6) || (type == pm::Clear && n == 0) ||
+                         (type == pm::Config && n <= pm::Max))) {
+      pm::send(boardUart, type, data, n);
+    }
+  });
+  boardReader.read(boardUart, [](uint8_t type, const uint8_t *data, size_t n) {
+    if (pcMode && type == pm::Ack && n == 1) pm::send(Serial, type, data, n);
+  });
+  const uint32_t now = millis();
+  if (pcMode && now - lastPc >= pm::Timeout) {
+    pcMode = false;
+    pm::send(boardUart, pm::Local);
+    sendKeyboard();
+    sendMouse(0, 0);
+  }
+  if (now - lastMode >= pm::Heartbeat) {
+    lastMode = now;
+    pm::send(boardUart, pcMode ? pm::PC : pm::Local);
+  }
+  if (hostReady) {
+    USBHost.task();
+    bool anyKeyboard = false;
+    for (size_t i = 0; i < KeyboardSlots; ++i) {
+      const bool mounted = keyboards[i].mounted();
+      if (!mounted && hadKeyboard[i]) {
+        keyboardStates[i] = {};
+        const pm::KeyboardReport merged = pm::mergeKeyboardReports(keyboardStates);
+        keys[0] = merged.modifiers;
+        memcpy(keys + 1, merged.codes, sizeof(merged.codes));
+        if (!pcMode) sendKeyboard();
+      }
+      hadKeyboard[i] = mounted;
+      anyKeyboard |= mounted;
+    }
+    hadAnyKeyboard = anyKeyboard;
+    bool m = mouse.mounted();
+    if (!m && hadMouse) {
+      mouseButtons = 0;
+      if (!pcMode) sendMouse(0, 0);
+    }
+    hadMouse = m;
+  }
+  if (!pcMode && now - lastSnapshot >= 100) {
+    lastSnapshot = now;
+    sendKeyboard();
+    sendMouse(0, 0);
+  }
+  delay(1);
+}
