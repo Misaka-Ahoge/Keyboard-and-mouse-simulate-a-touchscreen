@@ -39,6 +39,13 @@ uint32_t tapNextAt = 0;
 Point joyPoint = {}, viewPoint = {}, pending = {};
 uint32_t keyboardPackets = 0, mousePackets = 0;
 uint32_t lastCameraMotion = 0, cameraIdleReleases = 0;
+constexpr uint8_t cursorId = 3;
+constexpr uint32_t cursorWaitMs = 30000;
+bool cursorRequested = false, cursorDown = false, cursorArmed = false, cursorDirty = false;
+bool cursorConnectedWhileMapping = false;
+uint32_t cursorStarted = 0, cursorSentAt = 0;
+Point cursorPoint = {};
+ConfigBluetooth::Screen cursorGeometry = {};
 
 void reportStatus() {
   Serial.printf("PM2 mode=%c profile=%u rotation=%u size=%ux%u paused=%u key_armed=%u mouse_armed=%u key_packets=%lu mouse_packets=%lu link_age=%lu\n",
@@ -50,6 +57,10 @@ void reportStatus() {
                 profile.low.x, profile.low.y, profile.high.x, profile.high.y, profile.speedX, profile.speedY,
                 profile.center.x, profile.center.y, unsigned(profile.sprintKey), profile.sprintExtra);
   Serial.printf("PM2 CAMERA active=%u idle_releases=%lu\n", unsigned(camera), static_cast<unsigned long>(cameraIdleReleases));
+  Serial.printf("PM2 CURSOR waiting=%u ready=%u down=%u connected_while_mapping=%u\n",
+                unsigned(cursorRequested && !cursorGeometry.width),
+                unsigned(cursorRequested && cursorGeometry.width), unsigned(cursorDown),
+                unsigned(cursorConnectedWhileMapping));
 }
 
 bool decodeProfile(const uint8_t *p, size_t n, Profile &out) {
@@ -100,8 +111,24 @@ void releaseLocal() {
   keyArmed = mouseArmed = false;
 }
 
+void resetCursorInput() {
+  cursorRequested = cursorDown = cursorArmed = false;
+  cursorGeometry = {};
+  releaseLocal();
+  if (hasProfile) touch.setRotation(profile.rotation);
+}
+
+void closeCursor() {
+  if (!cursorRequested && !cursorConnectedWhileMapping) return;
+  cursorConnectedWhileMapping = false;
+  configBluetooth.closeCursor();
+  resetCursorInput();
+}
+
 void setMode(uint8_t next) {
   if (next == mode) return;
+  closeCursor();
+  paused = false;
   releaseLocal();
   memset(keys, 0, sizeof(keys));
   mouseButtons = 0;
@@ -122,6 +149,78 @@ bool keyDown(uint8_t code) {
 bool emit(uint8_t action, uint8_t id, Point p) {
   return touch.event(action, id, lroundf(constrain(p.x, 0.f, float(axisMax))),
                      lroundf(constrain(p.y, 0.f, float(axisMax))));
+}
+
+void setPaused(bool value) {
+  paused = value;
+  resetCursorInput();
+  if (!paused) {
+    const auto screen = configBluetooth.cursorScreen();
+    cursorConnectedWhileMapping = screen.width != 0;
+    if (cursorConnectedWhileMapping) {
+      configBluetooth.notifyCursor(0, 0, false, screen.rotation, false);
+      cursorSentAt = millis();
+    } else configBluetooth.closeCursor();
+  } else {
+    cursorConnectedWhileMapping = false;
+    if (!configBluetooth.openCursor()) return;
+    cursorRequested = true;
+    cursorDirty = true;
+    cursorStarted = millis();
+    cursorPoint = {axisMax / 2.0f, axisMax / 2.0f};
+  }
+}
+
+void updateCursorInput(int16_t dx, int16_t dy, bool left) {
+  if (!cursorGeometry.width || !configBluetooth.cursorScreen().width || !touch.recover()) return;
+  Point next = {constrain(cursorPoint.x + dx * float(axisMax) / cursorGeometry.width, 0.f, float(axisMax)),
+                constrain(cursorPoint.y + dy * float(axisMax) / cursorGeometry.height, 0.f, float(axisMax))};
+  bool moved = next.x != cursorPoint.x || next.y != cursorPoint.y;
+  if (moved) { cursorPoint = next; cursorDirty = true; }
+  // A button held while switching modes must be released before the first click.
+  if (!cursorArmed) { cursorArmed = !left; return; }
+  if (cursorDown && moved && !emit(2, cursorId, cursorPoint)) {
+    cursorDown = cursorArmed = false;
+    return;
+  }
+  if (left && !cursorDown) {
+    cursorDown = emit(0, cursorId, cursorPoint);
+    cursorArmed = cursorDown;
+    cursorDirty = true;
+  } else if (!left && cursorDown && touch.tryReleaseContact(cursorId)) {
+    cursorDown = false;
+    cursorDirty = true;
+  }
+}
+
+void updateCursor() {
+  if (!cursorRequested && !cursorConnectedWhileMapping) return;
+  auto geometry = configBluetooth.cursorScreen();
+  uint32_t now = millis();
+  if (!geometry.width) {
+    if (cursorConnectedWhileMapping || cursorGeometry.width || now - cursorStarted >= cursorWaitMs) closeCursor();
+    return;
+  }
+  if (cursorConnectedWhileMapping) {
+    if (now - cursorSentAt >= 200) {
+      configBluetooth.notifyCursor(0, 0, false, geometry.rotation, false);
+      cursorSentAt = now;
+    }
+    return;
+  }
+  if (geometry.width != cursorGeometry.width || geometry.height != cursorGeometry.height ||
+      geometry.rotation != cursorGeometry.rotation) {
+    touch.release();
+    cursorDown = cursorArmed = false;
+    cursorGeometry = geometry;
+    touch.setRotation(geometry.rotation);
+    cursorDirty = true;
+  }
+  if (now - cursorSentAt >= (cursorDirty ? 16u : 200u)) {
+    configBluetooth.notifyCursor(lroundf(cursorPoint.x), lroundf(cursorPoint.y), cursorDown, geometry.rotation, true);
+    cursorDirty = false;
+    cursorSentAt = now;
+  }
 }
 
 bool duplicateAction(uint8_t index) {
@@ -253,6 +352,7 @@ bool saveProfile(const uint8_t *p, size_t n) {
       ok = prefs.putBytes("profile", p, n) == n;
   }
   if (ok) {
+    closeCursor();
     releaseLocal(); profile = decoded; hasProfile = true;
     if (mode == pm::Local) touch.setRotation(profile.rotation);
   }
@@ -268,7 +368,7 @@ void packet(uint8_t type, const uint8_t *p, size_t n) {
   if ((type == pm::PC || type == pm::Local) && !n) {
     lastLink = millis(); setMode(type); return;
   }
-  if (type == pm::Clear && !n) { releaseLocal(); return; }
+  if (type == pm::Clear && !n) { closeCursor(); releaseLocal(); return; }
   if (mode == pm::PC) {
     if (type == pm::Config) config(p, n);
     else if (type == pm::Touch && n == 6 && p[0] <= 2 && pm::u16(p + 2) <= axisMax && pm::u16(p + 4) <= axisMax) {
@@ -282,7 +382,7 @@ void packet(uint8_t type, const uint8_t *p, size_t n) {
       bool wasEnd = keyDown(0x4D), wasHome = keyDown(0x4A);
       memcpy(keys, p, sizeof(keys));
       if ((!wasEnd && keyDown(0x4D)) || (paused && !wasHome && keyDown(0x4A))) {
-        paused = !paused; releaseLocal();
+        setPaused(!paused);
       }
       if (!keyArmed && !memcmp(keys, "\0\0\0\0\0\0\0", sizeof(keys))) keyArmed = true;
       if (!paused && touch.recover()) { updateJoystick(); updateButtons(); }
@@ -290,7 +390,9 @@ void packet(uint8_t type, const uint8_t *p, size_t n) {
       ++mousePackets;
       mouseButtons = p[0];
       if (!mouseArmed && !mouseButtons) mouseArmed = true;
-      if (!paused && mouseArmed && touch.recover()) {
+      if (paused && cursorRequested) {
+        updateCursorInput(int16_t(pm::u16(p + 1)), int16_t(pm::u16(p + 3)), mouseButtons & 1);
+      } else if (!paused && mouseArmed && touch.recover()) {
         const int16_t dx = int16_t(pm::u16(p + 1)), dy = int16_t(pm::u16(p + 3));
         // Periodic mouse state and button-only packets do not extend a drag.
         if (dx || dy) {
@@ -316,7 +418,10 @@ void setup() {
     if (n && n <= sizeof(saved) && prefs.getBytes("profile", saved, n) == n)
       hasProfile = decodeProfile(saved, n, profile);
   }
-  hid.begin(); USB.productName("Phone Mirror Touchscreen"); USB.begin();
+  hid.begin();
+  USB.productName("USB Touchscreen");
+  USB.firmwareVersion(0x0101);
+  USB.begin();
 }
 
 void loop() {
@@ -326,6 +431,7 @@ void loop() {
   reader.read(boardUart, packet);
   configBluetooth.tick(saveProfile);
   if (mode && millis() - lastLink >= pm::Timeout) setMode(0);
+  updateCursor();
   if (!touch.recover()) {
     if (mode == pm::Local) releaseLocal();
   } else if (mode == pm::Local && hasProfile && !paused) {
