@@ -3,6 +3,7 @@
 #include "WireLink.h"
 #include "TouchHid.h"
 #include "ConfigBluetooth.h"
+#include "JoystickMotion.h"
 
 USBHID hid;
 TouchHid touch(hid);
@@ -22,7 +23,7 @@ struct Profile {
   float speedX, speedY, radius;
   uint8_t sprintKey;
   float sprintExtra;
-  Point center, low, high;
+  Point center, low, high, cameraStartLow, cameraStartHigh;
   Binding actions[maxActions];
 };
 Profile profile;
@@ -30,7 +31,8 @@ uint8_t mode = 0;
 uint32_t lastLink = 0;
 bool hasProfile = false, storage = false;
 bool paused = false, keyArmed = false, mouseArmed = false;
-bool joystick = false, camera = false;
+bool joystick = false, joyReleasePending = false, camera = false;
+JoystickMotion joyMotion;
 uint8_t keys[7] = {}, mouseButtons = 0;
 uint8_t states[maxActions] = {};
 bool duplicateHeld[maxActions] = {};
@@ -57,6 +59,9 @@ void reportStatus() {
                 profile.low.x, profile.low.y, profile.high.x, profile.high.y, profile.speedX, profile.speedY,
                 profile.center.x, profile.center.y, unsigned(profile.sprintKey), profile.sprintExtra);
   Serial.printf("PM2 CAMERA active=%u idle_releases=%lu\n", unsigned(camera), static_cast<unsigned long>(cameraIdleReleases));
+  Serial.printf("PM2 CAMERA_START bounds=%.1f,%.1f,%.1f,%.1f\n",
+                profile.cameraStartLow.x, profile.cameraStartLow.y,
+                profile.cameraStartHigh.x, profile.cameraStartHigh.y);
   Serial.printf("PM2 CURSOR waiting=%u ready=%u down=%u connected_while_mapping=%u\n",
                 unsigned(cursorRequested && !cursorGeometry.width),
                 unsigned(cursorRequested && cursorGeometry.width), unsigned(cursorDown),
@@ -64,12 +69,15 @@ void reportStatus() {
 }
 
 bool decodeProfile(const uint8_t *p, size_t n, Profile &out) {
-  if (n < headerSize || p[0] < 1 || p[0] > 6 || p[1] > 3) return false;
+  if (n < headerSize || p[0] < 1 || p[0] > 8 || p[1] > 3) return false;
   const bool modern = p[0] >= 5;
   const bool hasRadius = p[0] >= 3;
-  const bool dual = p[0] == 2 || p[0] == 4 || p[0] == 6;
-  const size_t header = (dual ? headerSize + 2 : headerSize) + (modern ? 3 : 0);
+  const bool dual = p[0] % 2 == 0;
+  const bool hasCameraStart = p[0] >= 7;
+  const size_t baseHeader = headerSize + (dual ? 2 : 0) + (modern ? 3 : 0);
+  const size_t header = baseHeader + (hasCameraStart ? pm::CameraStartBytes : 0);
   const size_t actionBytes = hasRadius ? 7 : 5;
+  if (n > pm::Max + (hasCameraStart ? pm::CameraStartBytes : 0)) return false;
   if (n < header || p[header - 1] > maxActions || n != header + actionBytes * p[header - 1]) return false;
   uint16_t w = pm::u16(p + 2), h = pm::u16(p + 4), r = pm::u16(p + 14);
   uint16_t speedX = pm::u16(p + 24), speedY = dual ? pm::u16(p + 26) : speedX;
@@ -90,20 +98,31 @@ bool decodeProfile(const uint8_t *p, size_t n, Profile &out) {
   out.speedX = speedX / 1000.f; out.speedY = speedY / 1000.f;
   // The legacy header length includes the byte position occupied by the
   // action count, so the three sprint bytes begin at header - 4.
-  out.sprintKey = modern ? p[header - 4] : 0xA1;  // Shift for legacy profiles.
-  out.sprintExtra = modern ? float(pm::u16(p + header - 3)) / axisMax : .5f;
+  out.sprintKey = modern ? p[baseHeader - 4] : 0xA1;  // Shift for legacy profiles.
+  out.sprintExtra = modern ? float(pm::u16(p + baseHeader - 3)) / axisMax : .5f;
   if (modern && (out.sprintKey == 0 || out.sprintExtra < 0.f || out.sprintExtra > 1.f)) return false;
+  out.cameraStartLow = out.cameraStartHigh = {(out.low.x + out.high.x) / 2, (out.low.y + out.high.y) / 2};
+  if (hasCameraStart) {
+    const uint8_t *range = p + baseHeader - 1;
+    uint16_t x0 = pm::u16(range), y0 = pm::u16(range + 2);
+    uint16_t x1 = pm::u16(range + 4), y1 = pm::u16(range + 6);
+    if (x0 >= x1 || y0 >= y1 || x1 > axisMax || y1 > axisMax) return false;
+    float scaleX = (out.high.x - out.low.x) / axisMax;
+    float scaleY = (out.high.y - out.low.y) / axisMax;
+    out.cameraStartLow = {out.low.x + x0 * scaleX, out.low.y + y0 * scaleY};
+    out.cameraStartHigh = {out.low.x + x1 * scaleX, out.low.y + y1 * scaleY};
+  }
   out.count = p[header - 1];
   for (uint8_t i = 0; i < out.count; ++i) {
     const uint8_t *a = p + header + actionBytes * i;
-    out.actions[i] = {a[0], pm::u16(a + 1), pm::u16(a + 3), hasRadius ? pm::u16(a + 5) : 0};
+    out.actions[i] = {a[0], pm::u16(a + 1), pm::u16(a + 3), hasRadius ? pm::u16(a + 5) : uint16_t(0)};
   }
   return true;
 }
 
 void releaseLocal() {
   touch.release();
-  joystick = camera = false;
+  joystick = joyReleasePending = camera = false;
   pending = {};
   memset(states, 0, sizeof(states));
   memset(duplicateHeld, 0, sizeof(duplicateHeld));
@@ -289,25 +308,35 @@ void updateJoystick() {
   bool directions[4];
   bool any = false;
   for (int i = 0; i < 4; ++i) any |= directions[i] = keyArmed && keyDown(profile.directions[i]);
-  if (!any) {
-    if (joystick) emit(1, 1, joyPoint);
-    joystick = false;
-    return;
+  if (!any && joystick) joyReleasePending = true;
+  if (joyReleasePending) {
+    if (!touch.tryReleaseContact(1)) return;
+    joystick = joyReleasePending = false;
   }
+  if (!any) return;
   const int dx = int(directions[3]) - directions[1];
   // S wins over W so W+S never accidentally triggers a forward sprint.
   const int dy = directions[2] ? 1 : directions[0] ? -1 : 0;
-  float radius = axisMax * profile.radius * min(profile.width, profile.height);
-  if (directions[0] && !directions[2] && keyDown(profile.sprintKey))
-    radius *= 1.f + profile.sprintExtra;
-  if (dx && dy) radius *= 0.70710678f;
-  Point target = {profile.center.x + radius * dx / profile.width,
-                  profile.center.y + radius * dy / profile.height};
+  const bool sprint = directions[0] && !directions[2] && keyDown(profile.sprintKey);
+  float magnitude = sprint ? 1.f + profile.sprintExtra : 1.f;
+  if (dx && dy) magnitude *= 0.70710678f;
+  const uint32_t now = millis();
   if (!joystick) {
-    joystick = emit(0, 1, profile.center);
+    if (!emit(0, 1, profile.center)) return;
+    joystick = true;
     joyPoint = profile.center;
-  } else if (target.x != joyPoint.x || target.y != joyPoint.y) {
-    if (emit(2, 1, target)) joyPoint = target;
+    joyMotion.begin(now, random(24000));
+  }
+  joyMotion.aim({magnitude * dx, magnitude * dy}, now);
+  if (!joyMotion.sampleDue(now)) return;
+  const auto offset = joyMotion.position(now, sprint);
+  const float radius = axisMax * profile.radius * min(profile.width, profile.height);
+  Point next = {
+    float(lroundf(constrain(profile.center.x + radius * offset.x / profile.width, 0.f, float(axisMax)))),
+    float(lroundf(constrain(profile.center.y + radius * offset.y / profile.height, 0.f, float(axisMax))))
+  };
+  if (next.x != joyPoint.x || next.y != joyPoint.y) {
+    if (emit(2, 1, next)) joyPoint = next;
     else joystick = false;
   }
 }
@@ -324,7 +353,13 @@ void updateCamera() {
   }
   if (fabsf(pending.x) < 0.5f * axisMax / profile.width && fabsf(pending.y) < 0.5f * axisMax / profile.height) return;
   if (!camera) {
-    viewPoint = {(profile.low.x + profile.high.x) / 2, (profile.low.y + profile.high.y) / 2};
+    viewPoint = profile.cameraStartLow;
+    if (profile.cameraStartHigh.x > viewPoint.x) {
+      const float x = (random(1000000) + .5f) * .000001f;
+      const float y = (random(1000000) + .5f) * .000001f;
+      viewPoint.x += (profile.cameraStartHigh.x - viewPoint.x) * x;
+      viewPoint.y += (profile.cameraStartHigh.y - viewPoint.y) * y;
+    }
     camera = emit(0, 2, viewPoint);
     return;
   }
@@ -346,7 +381,7 @@ bool saveProfile(const uint8_t *p, size_t n) {
   Profile decoded;
   uint8_t ok = decodeProfile(p, n, decoded) && storage;
   if (ok) {
-    uint8_t current[pm::Max];
+    uint8_t current[pm::MaxSavedProfile];
     size_t len = prefs.getBytesLength("profile");
     if (len != n || prefs.getBytes("profile", current, n) != n || memcmp(current, p, n))
       ok = prefs.putBytes("profile", p, n) == n;
@@ -413,7 +448,7 @@ void setup() {
   boardUart.begin(pm::LinkBaud, SERIAL_8N1, pm::Rx, pm::Tx);
   storage = prefs.begin("phone-mirror");
   if (storage) {
-    uint8_t saved[pm::Max];
+    uint8_t saved[pm::MaxSavedProfile];
     auto n = prefs.getBytesLength("profile");
     if (n && n <= sizeof(saved) && prefs.getBytes("profile", saved, n) == n)
       hasProfile = decodeProfile(saved, n, profile);

@@ -23,7 +23,7 @@ class ConfigBluetooth : public BLECharacteristicCallbacks, public BLEServerCallb
   bool reconnect = false, confirmedRelease = false, cursorOpen = false;
   uint32_t pressedAt = 0, deadline = 0;
   uint16_t link = 0, expected = 0, used = 0;
-  uint8_t state = Closed, checksum = 0, data[pm::Max] = {};
+  uint8_t state = Closed, checksum = 0, data[pm::MaxSavedProfile] = {};
   uint8_t sequence = 0;
 
  public:
