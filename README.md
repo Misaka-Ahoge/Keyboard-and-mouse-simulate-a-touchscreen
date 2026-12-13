@@ -6,7 +6,9 @@
 
 ## 下载
 
-**成品包（不含源码）**：到 [Releases](https://github.com/Misaka-Ahoge/Keyboard-and-mouse-simulate-a-touchscreen/releases) 下载 `phone-mirror-share-no-source-code.zip`。
+**成品包（不含源码）**：到 [Releases](https://github.com/Misaka-Ahoge/Keyboard-and-mouse-simulate-a-touchscreen/releases) 下载最新的 `软件固件等全部资料及教程v*.zip`。
+
+当前版本 **v1.3.2**，修复了部分键鼠设备不被识别的问题。刷完后两块板都能正常识别键鼠；已经装过的板子只刷对应板的 `.ino.bin` 即可，不用整片擦除。
 
 解压后按顺序操作：
 
