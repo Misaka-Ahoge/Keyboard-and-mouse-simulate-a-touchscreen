@@ -6,9 +6,9 @@
 
 ## 下载
 
-**成品包（不含源码）**：到 [Releases](https://github.com/Misaka-Ahoge/Keyboard-and-mouse-simulate-a-touchscreen/releases) 下载最新的 `软件固件等全部资料及教程v*.zip`。
+**成品包（不含源码）**：到 [Releases](https://github.com/Misaka-Ahoge/Keyboard-and-mouse-simulate-a-touchscreen/releases) 下载最新的 `phone-mirror-share-v*.zip`。
 
-当前最新发布 **v1.3.2**。仓库源码内的板 1 已更新到 **1.3.11-hid-rearm**，修复运行中键鼠突然无响应的问题；板 2 仍为 1.3.6-cursor-fix，两款 App 仍为 1.3.6 / 1.3.0。已经刷过本项目的板 1 只需更新 `input_board.ino.bin`（地址 `0x10000`），板 2、App 和映射配置无需重写。新的正式成品包以 Releases 为准。
+当前版本 **v1.3.3**，修复运行中键鼠突然无响应的问题。板 1 固件更新到 **1.3.11-hid-rearm**，恢复了 ESP32 USB Host 核心对相邻 HID 接口的 abort 与重新挂接；板 2 仍为 1.3.6-cursor-fix，两款 App 仍为 1.3.6 / 1.3.0。已经刷过本项目的板 1 只需更新 `input_board.ino.bin`（地址 `0x10000`），板 2、App 和映射配置无需重写。
 
 解压后按顺序操作：
 
