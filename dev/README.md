@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 手机投屏查看器 | `dev/android/src/local/phonemirror/viewer` | 1.3.6 |
 | 猪猪生日提醒（光标） | `dev/cursor/src/local/phonemirror/cursor` | 1.3.0 |
-| 板 1 | `dev/firmware/input_board` | 1.3.10-usb-recovery |
+| 板 1 | `dev/firmware/input_board` | 1.3.11-hid-rearm |
 | 板 2 | `dev/firmware/touch_board` | 1.3.6-cursor-fix |
 | 电脑投屏 | 03 目录的 `receiver.py`、`viewer.py` | 启动入口为 `open-viewer.cmd` |
 | 外壳、装配 | `dev/mechanical` | 含建模脚本、装配 STEP 和 FreeCAD 文件 |
@@ -36,6 +36,8 @@ python -B dev/build_firmware.py 2
 ```
 
 固件脚本调用本机 Arduino CLI、ESP32 Arduino 3.3.12 和 esptool 5.3.1。路径见脚本开头。用 16 MB Flash 配置，板 2 沿用工程中的 `partitions.csv`。脚本核对现有分区表、合并完整镜像并验证应用区，产物在 `dev/.build/input_board` 与 `dev/.build/touch_board`。脚本只构建，不烧录，也不覆盖 01 目录。
+
+板 1 的 `dev/firmware/input_board/build_opt.h` 必须保持 `-DUSBHOST_HID_XFER_ABORT=1`。这是 ESP32 USB Host 核心在相邻 HID 接口挂载/卸载后，对停摆接口执行 abort 并重新接收的恢复路径；改回 0 会让键鼠可能突然无响应。600ms 停滞重启只作为最后兜底。
 
 离线测试使用 Visual Studio 2022 Professional 的 C++ 工具和 JDK，覆盖板 1 的集线器热插拔、键鼠报告和队列、USB 停滞判定以及 Android 配置序列化。寄存器采样与真实外设行为需要在板上验证。
 
