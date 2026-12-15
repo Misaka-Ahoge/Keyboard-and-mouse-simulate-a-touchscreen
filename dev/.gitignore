@@ -1,0 +1,8 @@
+.build/
+.keys/
+*.p12
+*.jks
+android/sdk/
+mechanical/deps/
+out/
+__pycache__/

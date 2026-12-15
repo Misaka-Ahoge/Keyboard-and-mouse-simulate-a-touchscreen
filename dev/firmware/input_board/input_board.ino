@@ -5,12 +5,16 @@
 #include <USBHostHID.h>
 #include <tusb.h>
 #include <host/hcd.h>
+#include <esp_attr.h>
+#include <esp_system.h>
 #include "KeyboardState.h"
+#include "KeyboardInput.h"
 #include "MouseInput.h"
 #include "WireLink.h"
+#include "HubHotplug.h"
 
 constexpr size_t KeyboardSlots = 4;
-USBHostHIDKeyboard keyboards[KeyboardSlots];
+KeyboardInput keyboards[KeyboardSlots];
 pm::KeyboardReport keyboardStates[KeyboardSlots] = {};
 MouseInput mouse;
 pm::Reader pcReader, boardReader;
@@ -23,6 +27,20 @@ bool hadAnyKeyboard = false, hadMouse = false;
 uint32_t keyboardReports = 0, mouseReports = 0;
 uint32_t keyboardSlotReports[KeyboardSlots] = {};
 
+constexpr char BuildVersion[] = "PM1 BUILD 1.3.10-usb-recovery";
+struct RecoveryRecord {
+  uint32_t signature, count, stallMs, haltMask;
+};
+constexpr uint32_t RecoverySignature = 0x504d5231;
+RTC_NOINIT_ATTR static RecoveryRecord recovery;
+
+void printRecovery() {
+  if (recovery.signature != RecoverySignature) return;
+  Serial.printf("PM1 USB_RECOVERY count=%lu reason=stuck_host_channels stable_ms=%lu halt_mask=%02lx\n",
+                static_cast<unsigned long>(recovery.count), static_cast<unsigned long>(recovery.stallMs),
+                static_cast<unsigned long>(recovery.haltMask));
+}
+
 struct UsbProbe {
   uint16_t vid, pid;
   uint8_t deviceClass, configsSeen, interfaces, upstreamHub, upstreamPort;
@@ -33,6 +51,7 @@ UsbProbe usbProbes[CFG_TUH_DEVICE_MAX + CFG_TUH_HUB + 1] = {};
 uint32_t usbAttaches = 0, usbRemoves = 0;
 
 extern "C" void IRAM_ATTR tuh_event_hook_cb(uint8_t, uint32_t eventId, bool) {
+  pmusb::event(eventId);
   if (eventId == HCD_EVENT_DEVICE_ATTACH) __atomic_fetch_add(&usbAttaches, 1, __ATOMIC_RELAXED);
   if (eventId == HCD_EVENT_DEVICE_REMOVE) __atomic_fetch_add(&usbRemoves, 1, __ATOMIC_RELAXED);
 }
@@ -47,6 +66,7 @@ extern "C" void tuh_enum_descriptor_device_cb(uint8_t address, const tusb_desc_d
 
 extern "C" bool tuh_enum_descriptor_configuration_cb(uint8_t address, uint8_t,
                                                      const tusb_desc_configuration_t *desc) {
+  pmhub::observeConfiguration(address, desc);
   if (address < sizeof(usbProbes) / sizeof(usbProbes[0])) {
     ++usbProbes[address].configsSeen;
     usbProbes[address].interfaces = desc->bNumInterfaces;
@@ -54,8 +74,25 @@ extern "C" bool tuh_enum_descriptor_configuration_cb(uint8_t address, uint8_t,
   return true;
 }
 
+void printInputStats(const char *kind, unsigned slot, const pm::InputStats &stats) {
+  const uint32_t now = millis();
+  Serial.printf("PM1 %s slot=%u rx=%lu valid=%lu rejected=%lu overflow=%lu pending=%u rx_age_ms=%ld valid_age_ms=%ld\n",
+                kind, slot, static_cast<unsigned long>(stats.received), static_cast<unsigned long>(stats.accepted),
+                static_cast<unsigned long>(stats.rejected), static_cast<unsigned long>(stats.overflows),
+                unsigned(stats.pending), stats.received ? long(now - stats.lastReceived) : -1L,
+                stats.accepted ? long(now - stats.lastAccepted) : -1L);
+}
+
 void reportStatus() {
+  Serial.println(BuildVersion);
+  const auto usb = pmusb::snapshot();
+  pmusb::printStatus(usb);
+  printRecovery();
+  Serial.printf("PM1 SYSTEM reset=%u heap_free=%u heap_min=%u\n", unsigned(esp_reset_reason()),
+                unsigned(ESP.getFreeHeap()), unsigned(ESP.getMinFreeHeap()));
+  pmhub::printStatus();
   mouse.printProbe();
+  printInputStats("MOUSE", 0, mouse.stats());
   Serial.printf("PM1 mode=%s host=%s keyboard=%u mouse=%u key_reports=%lu mouse_reports=%lu\n",
                 pcMode ? "PC" : "LOCAL", hostReady ? "OK" : "FAIL",
                 unsigned(hadAnyKeyboard), unsigned(hadMouse),
@@ -71,19 +108,24 @@ void reportStatus() {
                   unsigned(keyboardStates[i].codes[1]), unsigned(keyboardStates[i].codes[2]),
                   unsigned(keyboardStates[i].codes[3]), unsigned(keyboardStates[i].codes[4]),
                   unsigned(keyboardStates[i].codes[5]));
+    printInputStats("KBD", unsigned(i), keyboards[i].stats());
   }
   for (uint8_t address = 1; address < sizeof(usbProbes) / sizeof(usbProbes[0]); ++address) {
     const UsbProbe &probe = usbProbes[address];
     if (!probe.seen && !probe.configsSeen) continue;
-    const bool mounted = tuh_mounted(address);
-    const unsigned hidCount = mounted && address <= CFG_TUH_DEVICE_MAX ? tuh_hid_itf_get_count(address) : 0;
+    const bool mounted = usb.devices[address].mounted;
+    const unsigned hidCount = usb.devices[address].hidCount;
     Serial.printf("PM1 USB addr=%u parent=%u port=%u descriptor=%u vid=%04x pid=%04x class=%02x cfg=%u ifaces=%u mounted=%u hid=%u\n",
                   unsigned(address), unsigned(probe.upstreamHub), unsigned(probe.upstreamPort),
                   unsigned(probe.seen), unsigned(probe.vid), unsigned(probe.pid), unsigned(probe.deviceClass),
                   unsigned(probe.configsSeen), unsigned(probe.interfaces), unsigned(mounted), hidCount);
-    for (uint8_t i = 0; i < hidCount; ++i) {
-      Serial.printf("PM1 USB HID addr=%u index=%u protocol=%u\n",
-                    unsigned(address), unsigned(i), unsigned(tuh_hid_interface_protocol(address, i)));
+    Serial.printf("PM1 USB_CONTROL addr=%u busy=%u\n", unsigned(address), unsigned(usb.devices[address].controlBusy));
+    for (unsigned i = 0; i < usb.hidUsed; ++i) {
+      const auto &hid = usb.hid[i];
+      if (hid.address != address) continue;
+      Serial.printf("PM1 USB HID addr=%u index=%u number=%u protocol=%u ready=%u\n",
+                    unsigned(address), unsigned(hid.index), unsigned(hid.number),
+                    unsigned(hid.protocol), unsigned(hid.ready));
     }
   }
 }
@@ -93,6 +135,24 @@ void sendMouse(int16_t x, int16_t y) {
   uint8_t msg[5] = {mouseButtons};
   pm::put16(msg + 1, x); pm::put16(msg + 3, y);
   pm::send(boardUart, pm::Mouse, msg, sizeof(msg));
+}
+
+void recoverStalledUsb() {
+  uint32_t haltMask = 0;
+  const uint32_t stalledFor = pmusb::confirmedStall(haltMask);
+  if (!stalledFor) return;
+
+  for (auto &state : keyboardStates) state = {};
+  memset(keys, 0, sizeof(keys));
+  mouseButtons = 0;
+  pm::send(boardUart, pm::Clear);
+  sendKeyboard();
+  sendMouse(0, 0);
+  boardUart.flush(true);
+
+  const uint32_t count = recovery.signature == RecoverySignature ? recovery.count : 0;
+  recovery = {RecoverySignature, count + 1, stalledFor, haltMask};
+  esp_restart();
 }
 
 void onKeys(uint8_t modifiers, const uint8_t codes[6], void *arg) {
@@ -118,6 +178,9 @@ void onMouse(int16_t x, int16_t y, uint8_t buttons, int8_t wheel, void *) {
 void setup() {
   Serial.setRxBufferSize(2048);
   Serial.begin(pm::PcBaud);
+  const esp_reset_reason_t reason = esp_reset_reason();
+  if (reason == ESP_RST_POWERON || reason == ESP_RST_BROWNOUT) recovery = {};
+  printRecovery();
   boardUart.setRxBufferSize(2048);
   boardUart.begin(pm::LinkBaud, SERIAL_8N1, pm::Rx, pm::Tx);
   for (size_t i = 0; i < KeyboardSlots; ++i) {
@@ -162,6 +225,7 @@ void loop() {
   }
   if (hostReady) {
     USBHost.task();
+    pmhub::tick(now);
     bool anyKeyboard = false;
     for (size_t i = 0; i < KeyboardSlots; ++i) {
       const bool mounted = keyboards[i].mounted();
@@ -182,6 +246,7 @@ void loop() {
       if (!pcMode) sendMouse(0, 0);
     }
     hadMouse = m;
+    if (!pcMode) recoverStalledUsb();
   }
   if (!pcMode && now - lastSnapshot >= 100) {
     lastSnapshot = now;

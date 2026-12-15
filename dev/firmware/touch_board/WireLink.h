@@ -7,7 +7,7 @@ constexpr int Rx = 17, Tx = 18;
 constexpr uint32_t Heartbeat = 50, Timeout = 300;
 constexpr size_t Max = 384;
 constexpr size_t CameraStartBytes = 8;
-constexpr size_t MaxSavedProfile = Max + CameraStartBytes;
+constexpr size_t MaxSavedProfile = 768;
 enum : uint8_t { PC = 'P', Local = 'L', Touch = 'T', Clear = 'X', Keyboard = 'K', Mouse = 'M', Config = 'C', Ack = 'A' };
 
 inline uint8_t crcByte(uint8_t crc, uint8_t byte) {

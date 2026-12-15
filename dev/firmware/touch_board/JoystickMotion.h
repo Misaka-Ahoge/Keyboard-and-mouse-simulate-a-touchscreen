@@ -1,6 +1,7 @@
 #pragma once
 #include <math.h>
 #include <stdint.h>
+#include "MappingOptions.h"
 
 // The USB report cadence stays fixed. Direction and radius targets change at
 // random intervals and are interpolated continuously, producing a rounded,
@@ -9,16 +10,18 @@ class JoystickMotion {
  public:
   struct Offset { float x, y; };
 
-  void begin(uint32_t now, uint32_t phase) {
+  void begin(uint32_t now, uint32_t phase, const mapping::Motion &settings) {
+    options = settings;
     from = target = {};
     changedAt = sampledAt = now;
     randomState = phase ^ (now * 747796405u) ^ 0x9e3779b9u;
     if (!randomState) randomState = 0x6d2b79f5u;
     radialFrom = radialTarget = radialScale = 0.f;
     angleFrom = angleTarget = angleOffset = 0.f;
+    holding = false;
     jitterAt = now;
     jitterDuration = randomBetween(JitterTransitionMinMs, JitterTransitionMaxMs);
-    nextJitterAt = now + randomBetween(JitterIntervalMinMs, JitterIntervalMaxMs);
+    nextJitterAt = now + randomBetween(options.joyInterval.low, options.joyInterval.high);
   }
 
   void aim(Offset next, uint32_t now) {
@@ -26,7 +29,7 @@ class JoystickMotion {
     from = baseline(now);
     // S takes priority even during the transition out of a forward sprint.
     if (next.y > 0.f && from.y < 0.f) from.y = 0.f;
-    duration = randomBetween(DirectionTransitionMinMs, DirectionTransitionMaxMs);
+    duration = randomBetween(options.turnDuration.low, options.turnDuration.high);
     target = next;
     changedAt = now;
   }
@@ -40,7 +43,7 @@ class JoystickMotion {
   Offset position(uint32_t now, bool sprint) {
     Offset offset = baseline(now);
     if (offset.x == 0.f && offset.y == 0.f) return offset;
-    updateJitter(now);
+    updateJitter(now, now - changedAt >= duration);
 
     const float length = sqrtf(offset.x * offset.x + offset.y * offset.y);
     if (length <= 0.0001f) return offset;
@@ -53,22 +56,18 @@ class JoystickMotion {
   }
 
  private:
-  static constexpr uint32_t DirectionTransitionMinMs = 50;
-  static constexpr uint32_t DirectionTransitionMaxMs = 90;
-  static constexpr uint32_t JitterIntervalMinMs = 20;
-  static constexpr uint32_t JitterIntervalMaxMs = 50;
   static constexpr uint32_t JitterTransitionMinMs = 24;
   static constexpr uint32_t JitterTransitionMaxMs = 72;
-  static constexpr float RadialJitterAmplitude = 0.05f;
-  static constexpr float AngleJitterAmplitude = 12.f * 0.01745329251994329577f;
 
+  mapping::Motion options;
   Offset from = {}, target = {};
   uint32_t changedAt = 0, sampledAt = 0;
   uint32_t jitterAt = 0, nextJitterAt = 0, randomState = 1;
   uint32_t jitterDuration = JitterTransitionMinMs;
   float radialFrom = 0.f, radialTarget = 0.f, radialScale = 0.f;
   float angleFrom = 0.f, angleTarget = 0.f, angleOffset = 0.f;
-  uint8_t duration = DirectionTransitionMinMs;
+  uint16_t duration = 50;
+  bool holding = false;
 
   uint32_t nextRandom() {
     // Xorshift32 keeps the motion independent of USB report timing.
@@ -93,16 +92,20 @@ class JoystickMotion {
     return angle;
   }
 
-  void updateJitter(uint32_t now) {
-    if (int32_t(now - nextJitterAt) >= 0) {
+  void updateJitter(uint32_t now, bool atTarget) {
+    const auto amplitude = atTarget ? options.joyHoldAmplitude : options.joyAmplitude;
+    const auto angle = atTarget ? options.joyHoldAngle : options.joyAngle;
+    const auto interval = atTarget ? options.joyHoldInterval : options.joyInterval;
+    if (holding != atTarget || ((amplitude || angle) && int32_t(now - nextJitterAt) >= 0)) {
+      holding = atTarget;
       radialFrom = radialScale;
-      radialTarget = randomSigned(RadialJitterAmplitude);
+      radialTarget = randomSigned(amplitude * .01f);
       angleFrom = angleOffset;
-      angleTarget = randomSigned(AngleJitterAmplitude);
+      angleTarget = randomSigned(angle * 0.01745329251994329577f);
       angleTarget = wrapAngle(angleTarget);
       jitterAt = now;
       jitterDuration = randomBetween(JitterTransitionMinMs, JitterTransitionMaxMs);
-      nextJitterAt = now + randomBetween(JitterIntervalMinMs, JitterIntervalMaxMs);
+      nextJitterAt = now + randomBetween(interval.low, interval.high);
     }
     const uint32_t elapsed = now - jitterAt;
     if (elapsed >= jitterDuration) {

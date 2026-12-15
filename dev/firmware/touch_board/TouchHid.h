@@ -28,7 +28,7 @@ class TouchHid : public USBHIDDevice {
   };
 #undef PM_FINGER
   USBHID &hid;
-  struct Point { uint16_t x, y; uint8_t id; bool used; } active[TouchFrame::MaxContacts] = {};
+  struct Point { uint16_t x, y; uint8_t id, rotation; bool used; } active[TouchFrame::MaxContacts] = {};
   bool needsClear = false;
   TouchFrames frames;
   uint32_t sent = 0, full = 0;
@@ -42,7 +42,7 @@ class TouchHid : public USBHIDDevice {
   void point(uint8_t *out, const Point &p, bool down) {
     uint16_t x = p.x, y = p.y;
     // Inverse of Android's natural-to-display rotation; calibrate with --rotation.
-    switch (rotation) {
+    switch (p.rotation) {
       case 1: x = Limit - p.y; y = p.x; break;
       case 2: x = Limit - p.x; y = Limit - p.y; break;
       case 3: x = p.y; y = Limit - p.x; break;
@@ -101,7 +101,8 @@ public:
     recover();
   }
   bool tryReleaseContact(uint8_t id) { return event(1, id, 0, 0, true); }
-  bool event(uint8_t action, uint8_t id, uint16_t x, uint16_t y, bool retryUp = false) {
+  bool event(uint8_t action, uint8_t id, uint16_t x, uint16_t y, bool retryUp = false,
+             uint8_t orientation = 0xFF) {
     if (!recover()) return false;
     Point *slot = nullptr, *empty = nullptr;
     for (auto &p : active) {
@@ -117,7 +118,7 @@ public:
       if (retryUp) return false;
     } else if (slot || (action == 0 && empty)) {
       if (!slot) slot = empty;
-      *slot = {x, y, id, true};
+      *slot = {x, y, id, orientation > 3 ? rotation : orientation, true};
       if (send(nullptr, false, action == 2)) return true;
     } else {
       return false;
