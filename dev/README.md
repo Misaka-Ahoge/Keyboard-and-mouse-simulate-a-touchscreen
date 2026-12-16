@@ -1,13 +1,13 @@
 # 普通版开发说明
 
-普通版工作目录为 `D:\Deepseek Harness\phone-mirror-share`。下面的命令均从此目录执行。日常开发使用本目录内的文件，旧工程和 Pro 版可独立维护。
+当前发布版本为 **v1.3.5**。普通版工作目录为 `D:\Deepseek Harness\phone-mirror-share`。下面的命令均从此目录执行。日常开发使用本目录内的文件，旧工程和 Pro 版可独立维护。
 
-| 模块 | 源码 | 本次整理时的版本 |
+| 模块 | 源码 | 当前版本 |
 | --- | --- | --- |
-| 手机投屏查看器 | `dev/android/src/local/phonemirror/viewer` | 1.3.6 |
+| 手机投屏查看器 | `dev/android/src/local/phonemirror/viewer` | 1.3.7 |
 | 猪猪生日提醒（光标） | `dev/cursor/src/local/phonemirror/cursor` | 1.3.0 |
-| 板 1 | `dev/firmware/input_board` | 1.3.11-hid-rearm |
-| 板 2 | `dev/firmware/touch_board` | 1.3.6-cursor-fix |
+| 板 1 | `dev/firmware/input_board` | 1.3.13-no-abort |
+| 板 2 | `dev/firmware/touch_board` | 1.3.7-touch-rate |
 | 电脑投屏 | 03 目录的 `receiver.py`、`viewer.py` | 启动入口为 `open-viewer.cmd` |
 | 外壳、装配 | `dev/mechanical` | 含建模脚本、装配 STEP 和 FreeCAD 文件 |
 
@@ -37,7 +37,7 @@ python -B dev/build_firmware.py 2
 
 固件脚本调用本机 Arduino CLI、ESP32 Arduino 3.3.12 和 esptool 5.3.1。路径见脚本开头。用 16 MB Flash 配置，板 2 沿用工程中的 `partitions.csv`。脚本核对现有分区表、合并完整镜像并验证应用区，产物在 `dev/.build/input_board` 与 `dev/.build/touch_board`。脚本只构建，不烧录，也不覆盖 01 目录。
 
-板 1 的 `dev/firmware/input_board/build_opt.h` 必须保持 `-DUSBHOST_HID_XFER_ABORT=1`。这是 ESP32 USB Host 核心在相邻 HID 接口挂载/卸载后，对停摆接口执行 abort 并重新接收的恢复路径；改回 0 会让键鼠可能突然无响应。600ms 停滞重启只作为最后兜底。
+板 1 的 `dev/firmware/input_board/build_opt.h` 必须保持 `-DUSBHOST_HID_XFER_ABORT=0`。ESP32 USB Host 核心的 abort/重新挂接会在 DWC2 上留下停在 disabling 的 HID IN 通道，实测会让鼠标或键盘在启动或热插拔后失联；关闭该路径后常规枚举和热插拔稳定。600ms 停滞重启只作为最后兜底。
 
 离线测试使用 Visual Studio 2022 Professional 的 C++ 工具和 JDK，覆盖板 1 的集线器热插拔、键鼠报告和队列、USB 停滞判定以及 Android 配置序列化。寄存器采样与真实外设行为需要在板上验证。
 

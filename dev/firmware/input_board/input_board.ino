@@ -27,7 +27,7 @@ bool hadAnyKeyboard = false, hadMouse = false;
 uint32_t keyboardReports = 0, mouseReports = 0;
 uint32_t keyboardSlotReports[KeyboardSlots] = {};
 
-constexpr char BuildVersion[] = "PM1 BUILD 1.3.12-wheel";
+constexpr char BuildVersion[] = "PM1 BUILD 1.3.13-no-abort";
 struct RecoveryRecord {
   uint32_t signature, count, stallMs, haltMask;
 };
@@ -137,10 +137,10 @@ void sendMouse(int16_t x, int16_t y) {
   pm::send(boardUart, pm::Mouse, msg, sizeof(msg));
 }
 
-// build_opt.h keeps USBHOST_HID_XFER_ABORT at 1. The ESP32 USB host core uses
-// it to abort and re-arm a HID interrupt endpoint left idle by another
-// interface's mount/unmount. Do not disable it: the 600 ms stall watchdog
-// below only catches a fully halted host channel and is a last-resort fallback.
+// build_opt.h keeps USBHOST_HID_XFER_ABORT at 0. The v1.3.4 abort/re-arm path
+// can leave healthy DWC2 HID IN channels stuck in CHDIS; disabling it keeps
+// normal enumeration and hotplug stable. The 600 ms stall watchdog below
+// remains the last-resort fallback for a fully halted host channel.
 void recoverStalledUsb() {
   uint32_t haltMask = 0;
   const uint32_t stalledFor = pmusb::confirmedStall(haltMask);
