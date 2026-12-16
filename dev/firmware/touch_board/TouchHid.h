@@ -1,4 +1,5 @@
 #pragma once
+#include <Arduino.h>
 #include <USB.h>
 #include <USBHID.h>
 #include <tusb.h>
@@ -33,6 +34,9 @@ class TouchHid : public USBHIDDevice {
   TouchFrames frames;
   uint32_t sent = 0, full = 0;
   uint8_t rotation = 0;
+  uint16_t moveIntervalMs = 1;
+  uint32_t lastMoveAt = 0;
+  bool movePending = false;
   void pump() {
     if (frames.size() && hid.ready() && tud_hid_n_report(0, Report, frames.front(), TouchFrame::ReportBytes)) {
       frames.advance();
@@ -85,17 +89,27 @@ public:
       frames.reset();
       for (auto &p : active) p.used = false;
       needsClear = false;
+      movePending = false;
       return false;
     }
     pump();
+    if (!needsClear && movePending) {
+      const uint32_t now = millis();
+      if (now - lastMoveAt >= moveIntervalMs && send(nullptr, false, true)) {
+        lastMoveAt = now;
+        movePending = false;
+      }
+    }
     if (needsClear && send(nullptr, true)) {
       for (auto &p : active) p.used = false;
       needsClear = false;
+      movePending = false;
     }
     // A busy endpoint is normal. Keep held keys armed until actual disconnect.
     return !needsClear;
   }
   void setRotation(uint8_t value) { rotation = value; }
+  void setMoveIntervalMs(uint16_t ms) { moveIntervalMs = ms ? ms : 1; }
   void release() {
     for (auto &p : active) if (p.used) { needsClear = true; break; }
     recover();
@@ -113,13 +127,32 @@ public:
       if (!slot) return true;
       Point up = *slot;
       slot->used = false;
-      if (send(&up)) return true;
+      if (send(&up)) {
+        movePending = false;
+        return true;
+      }
       *slot = up;
       if (retryUp) return false;
     } else if (slot || (action == 0 && empty)) {
       if (!slot) slot = empty;
       *slot = {x, y, id, orientation > 3 ? rotation : orientation, true};
-      if (send(nullptr, false, action == 2)) return true;
+      if (action == 2) {
+        const uint32_t now = millis();
+        if (now - lastMoveAt >= moveIntervalMs) {
+          if (send(nullptr, false, true)) {
+            lastMoveAt = now;
+            movePending = false;
+            return true;
+          }
+        } else {
+          movePending = true;
+          return true;
+        }
+      } else if (send(nullptr, false, false)) {
+        lastMoveAt = millis();
+        movePending = false;
+        return true;
+      }
     } else {
       return false;
     }

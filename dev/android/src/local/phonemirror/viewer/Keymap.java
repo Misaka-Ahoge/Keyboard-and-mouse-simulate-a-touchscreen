@@ -23,15 +23,20 @@ final class Keymap {
         for (int i = 0; i < names.length; ++i) KEYS.put(names[i], codes[i]);
         for (int i = 1; i <= 12; ++i) KEYS.put("F" + i, 57 + i);
         KEYS.put("Home", 0x4A); KEYS.put("End", 0x4D);
-        KEYS.put("MouseLeft", 176); KEYS.put("MouseRight", 177); KEYS.put("MouseX1", 179); KEYS.put("MouseX2", 180);
+        KEYS.put("MouseLeft", 176); KEYS.put("MouseRight", 177); KEYS.put("MouseMiddle", 178);
+        KEYS.put("MouseX1", 179); KEYS.put("MouseX2", 180);
+        KEYS.put("MouseWheelUp", 181); KEYS.put("MouseWheelDown", 182);
         MAX_ACTIONS = 51;
     }
     static String keyLabel(String key) {
         return switch (key) {
             case "MouseLeft" -> "鼠标左键";
             case "MouseRight" -> "鼠标右键";
+            case "MouseMiddle" -> "鼠标中键";
             case "MouseX1" -> "鼠标侧键 1";
             case "MouseX2" -> "鼠标侧键 2";
+            case "MouseWheelUp" -> "滚轮上滑";
+            case "MouseWheelDown" -> "滚轮下滑";
             case "Space" -> "空格";
             case "Caps Lock" -> "CapsLk";
             case "Up" -> "↑";
@@ -61,7 +66,8 @@ final class Keymap {
     record CameraStart(double left, double top, double right, double bottom) { }
     CameraStart cameraStart;
     double gainX = 1.3, gainY = 1.3;
-    double joystickStart = 0, cameraIdleLow = 80, cameraIdleHigh = 80;
+    double joystickStart = 0, joystickEnd = 0, cameraIdleLow = 80, cameraIdleHigh = 80;
+    int touchRateHz = 1000;
     double joystickIntervalLow = 20, joystickIntervalHigh = 50;
     double joystickHoldIntervalLow = 20, joystickHoldIntervalHigh = 50;
     double turnDurationLow = 50, turnDurationHigh = 90;
@@ -100,7 +106,9 @@ final class Keymap {
         clone.left = left; clone.top = top; clone.right = right; clone.bottom = bottom;
         clone.cameraStart = cameraStart;
         clone.gainX = gainX; clone.gainY = gainY; clone.displayDpi = displayDpi;
-        clone.joystickStart = joystickStart; clone.cameraIdleLow = cameraIdleLow; clone.cameraIdleHigh = cameraIdleHigh;
+        clone.touchRateHz = touchRateHz;
+        clone.joystickStart = joystickStart; clone.joystickEnd = joystickEnd;
+        clone.cameraIdleLow = cameraIdleLow; clone.cameraIdleHigh = cameraIdleHigh;
         clone.joystickIntervalLow = joystickIntervalLow; clone.joystickIntervalHigh = joystickIntervalHigh;
         clone.joystickHoldIntervalLow = joystickHoldIntervalLow;
         clone.joystickHoldIntervalHigh = joystickHoldIntervalHigh;
@@ -122,7 +130,7 @@ final class Keymap {
     static Keymap parse(String text) throws JSONException {
         JSONObject root = new JSONObject(text.startsWith("\ufeff") ? text.substring(1) : text);
         int version = integer(root.get("version"));
-        if (version < 1 || version > 3) throw new JSONException("不支持这个配置版本。");
+        if (version < 1 || version > 5) throw new JSONException("不支持这个配置版本。");
         JSONArray size = vector(root.getJSONArray("size"), 2);
         Keymap map = new Keymap(integer(size.get(0)), integer(size.get(1)));
         if (root.has("display_dpi")) map.displayDpi = number(root.get("display_dpi"));
@@ -144,11 +152,13 @@ final class Keymap {
             map.cameraStart = new CameraStart(number(start.get(0)), number(start.get(1)),
                     number(start.get(2)), number(start.get(3)));
         }
-        map.gainX = number(camera.get(version == 3 ? "sensitivity_x" : "sensitivity"));
-        map.gainY = version == 3 ? number(camera.get("sensitivity_y")) : map.gainX;
+        boolean dual = version == 3 || version == 5;
+        map.gainX = number(camera.get(dual ? "sensitivity_x" : "sensitivity"));
+        map.gainY = dual ? number(camera.get("sensitivity_y")) : map.gainX;
         if (root.has("options")) {
             JSONObject options = root.getJSONObject("options");
             map.joystickStart = number(options.opt("joystick_start"));
+            if (options.has("joystick_end")) map.joystickEnd = number(options.get("joystick_end"));
             map.joystickIntervalLow = number(options.opt("joystick_interval_low"));
             map.joystickIntervalHigh = number(options.opt("joystick_interval_high"));
             map.turnDurationLow = number(options.opt("turn_duration_low"));
@@ -163,6 +173,7 @@ final class Keymap {
             if (options.has("joystick_hold_interval_high")) map.joystickHoldIntervalHigh = number(options.get("joystick_hold_interval_high"));
             map.cursorToggle = key(options.opt("cursor_toggle"));
             map.cameraBoundsEnabled = options.optBoolean("camera_bounds", true);
+            if (options.has("touch_rate_hz")) map.touchRateHz = integer(options.get("touch_rate_hz"));
         }
         JSONArray actions = root.getJSONArray("actions");
         if (actions.length() > MAX_ACTIONS) throw new JSONException("动作点过多。");
@@ -230,7 +241,9 @@ final class Keymap {
                 || start.right() - start.left() < MIN_START_SPAN || start.bottom() - start.top() < MIN_START_SPAN))
             throw new JSONException("请在视角区域内重新框选起点范围。");
         if (!range(gainX, .1, 8) || !range(gainY, .1, 8)) throw new JSONException("两轴灵敏度须在 0.1–8 之间。");
-        if (!range(joystickStart, 0, 90) || !range(joystickIntervalLow, 10, 500) ||
+        if (touchRateHz != 125 && touchRateHz != 250 && touchRateHz != 500 && touchRateHz != 1000)
+            throw new JSONException("触点移动上报频率无效。");
+        if (!range(joystickStart, 0, 90) || !range(joystickEnd, 0, 90) || !range(joystickIntervalLow, 10, 500) ||
                 !range(joystickIntervalHigh, joystickIntervalLow, 500) ||
                 !range(joystickHoldIntervalLow, 10, 500) ||
                 !range(joystickHoldIntervalHigh, joystickHoldIntervalLow, 500) ||
@@ -262,12 +275,12 @@ final class Keymap {
             if (!(action.radiusMm == 0 || range(action.radiusMm, .5, 10)))
                 throw new JSONException("按键点击范围须为 0（单点）或 0.5–10 毫米。");
             if (action.ruleType >= 4 && repeatedKeys.contains(action.key))
-                throw new JSONException("「" + keyLabel(action.key) + "」绑定了多个动作，不能设置连点或宏。");
-            if ((action.ruleType < 0 || (action.ruleType > 3 && action.ruleType != 4 && action.ruleType != 8)) ||
-                    (action.ruleType == 4 && !action.placed) ||
+                throw new JSONException("「" + keyLabel(action.key) + "」绑定了多个动作，不能设置连点、宏或鼠标控制触点。");
+            if ((action.ruleType < 0 || (action.ruleType > 3 && action.ruleType != 4 && action.ruleType != 8 && action.ruleType != 16)) ||
+                    ((action.ruleType == 4 || action.ruleType == 16) && !action.placed) ||
                     (action.ruleType >= 4 && (!range(action.gapLow, 10, 5000) || !range(action.gapHigh, action.gapLow, 5000))) ||
                     action.ruleType == 8 && (action.steps.isEmpty() || action.steps.size() > 12))
-                throw new JSONException("连点或宏参数无效。");
+                throw new JSONException("连点、宏或鼠标控制触点参数无效。");
             if (action.ruleType == 8) for (int step : action.steps)
                 if (step < 0 || step >= actions.size() || !actions.get(step).placed)
                     throw new JSONException("宏的每一步都需要选择已放置的触点。");
@@ -291,17 +304,20 @@ final class Keymap {
         if (cameraStart != null) camera.put("start_range",
                 array(cameraStart.left(), cameraStart.top(), cameraStart.right(), cameraStart.bottom()));
         boolean dual = gainX != gainY;
+        boolean extraOptions = touchRateHz != 1000 || joystickEnd != 0;
+        int version = extraOptions ? (dual ? 5 : 4) : (dual ? 3 : 2);
         if (dual) camera.put("sensitivity_x", gainX).put("sensitivity_y", gainY);
         else camera.put("sensitivity", gainX);
-        JSONObject options = new JSONObject().put("joystick_start", joystickStart)
+        JSONObject options = new JSONObject().put("joystick_start", joystickStart).put("joystick_end", joystickEnd)
                 .put("joystick_interval_low", joystickIntervalLow).put("joystick_interval_high", joystickIntervalHigh)
                 .put("turn_duration_low", turnDurationLow).put("turn_duration_high", turnDurationHigh)
                 .put("camera_idle_low", cameraIdleLow).put("camera_idle_high", cameraIdleHigh)
                 .put("joystick_angle", joystickAngle).put("joystick_amplitude", joystickAmplitude)
                 .put("joystick_hold_angle", joystickHoldAngle).put("joystick_hold_amplitude", joystickHoldAmplitude)
                 .put("joystick_hold_interval_low", joystickHoldIntervalLow).put("joystick_hold_interval_high", joystickHoldIntervalHigh)
+                .put("touch_rate_hz", touchRateHz)
                 .put("cursor_toggle", cursorToggle).put("camera_bounds", cameraBoundsEnabled);
-        JSONObject root = new JSONObject().put("version", dual ? 3 : 2)
+        JSONObject root = new JSONObject().put("version", version)
                 .put("size", array(width, height)).put("rotation", rotation < 0 ? JSONObject.NULL : rotation)
                 .put("display_dpi", displayDpi)
                 .put("joystick", new JSONObject().put("keys", array((Object[]) directions))
@@ -318,14 +334,23 @@ final class Keymap {
         return arr;
     }
     private static short axis(double number) { return (short) Math.rint(number * 32767); }
+    private int touchIntervalMs() {
+        return switch (touchRateHz) {
+            case 1000 -> 1;
+            case 500 -> 2;
+            case 250 -> 4;
+            default -> 8;
+        };
+    }
     byte[] wire() throws JSONException {
         validate(true);
         boolean dual = gainX != gainY;
+        boolean hasExtraOptions = touchRateHz != 1000 || joystickEnd != 0;
         CameraStart start = cameraStart;
-        int wireVersion = 15 + (dual ? 1 : 0);
+        int wireVersion = (hasExtraOptions ? 17 : 15) + (dual ? 1 : 0);
         int rangeBytes = start == null ? 0 : 8;
         int header = (dual ? 29 : 27) + 3 + rangeBytes;
-        int length = header + 7 * actions.size() + 24;
+        int length = header + 7 * actions.size() + 24 + (hasExtraOptions ? 2 : 0);
         int ruleCount = 0;
         for (Action action : actions) {
             if (action.ruleType == 0) continue;
@@ -363,6 +388,10 @@ final class Keymap {
         b.putShort((short) Math.round(cameraIdleLow)).putShort((short) Math.round(cameraIdleHigh));
         b.put((byte) joystickHoldAngle).put((byte) joystickHoldAmplitude);
         b.putShort((short) Math.round(joystickHoldIntervalLow)).putShort((short) Math.round(joystickHoldIntervalHigh));
+        if (hasExtraOptions) {
+            b.put((byte) touchIntervalMs());
+            b.put((byte) Math.round(joystickEnd));
+        }
         b.put((byte) ruleCount);
         for (int i = 0; i < actions.size(); i++) {
             Action a = actions.get(i);

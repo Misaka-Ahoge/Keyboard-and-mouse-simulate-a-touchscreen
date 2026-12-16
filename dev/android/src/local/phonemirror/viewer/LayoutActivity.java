@@ -7,10 +7,18 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Bundle;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.*;
 import java.io.File;
 import java.util.ArrayList;
@@ -34,11 +42,13 @@ public final class LayoutActivity extends Activity {
     private int tab, selected = -1;
     private boolean editCameraStart;
     private boolean placingAction;
+    private boolean movingJoystick;
     private boolean working, writing, destroyed;
     private Button boardButton;
     private final Button[] sections = new Button[3];
     private BoardWriter writer;
     private byte[] pending;
+    private PopupWindow rateHelpPopup;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -95,7 +105,6 @@ public final class LayoutActivity extends Activity {
         work.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL); page.addView(work);
         canvas = new LayoutCanvas(this, newlyPlaced -> {
             if (newlyPlaced >= 0) selected = map.orderNewPlacement(newlyPlaced);
-            placingAction = false;
             changed();
             refresh();
         });
@@ -120,16 +129,42 @@ public final class LayoutActivity extends Activity {
         Button b = button(row, title, action); b.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
         return b;
     }
+    private GradientDrawable buttonShape(int color) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setShape(GradientDrawable.RECTANGLE);
+        shape.setCornerRadius(dp(2));
+        shape.setColor(color);
+        return shape;
+    }
+    private static int pressedButtonColor(int color) {
+        int r = Color.red(color), g = Color.green(color), b = Color.blue(color);
+        return Color.rgb(
+                Math.min(255, Math.round(r + (255 - r) * .14f)),
+                Math.min(255, Math.round(g + (255 - g) * .14f)),
+                Math.min(255, Math.round(b + (255 - b) * .14f)));
+    }
+    private Drawable buttonBackground(int color) {
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[] {-android.R.attr.state_enabled}, buttonShape(BG));
+        states.addState(new int[] {android.R.attr.state_pressed}, buttonShape(pressedButtonColor(color)));
+        states.addState(new int[] {}, buttonShape(color));
+        return new InsetDrawable(states, dp(4), dp(6), dp(4), dp(6));
+    }
     private void styleButton(Button button, boolean selected, boolean missing) {
         button.setSelected(selected);
         int color = missing ? INCOMPLETE : selected ? SELECTED : NORMAL;
-        button.setBackgroundTintList(new ColorStateList(
-                new int[][] {{-android.R.attr.state_enabled}, {}}, new int[] {BG, color}));
+        // Rebuildable platform buttons can lose a background tint on this theme,
+        // so set an explicit state-list background instead of tinting the default one.
+        button.setBackgroundTintList(null);
+        button.setBackground(buttonBackground(color));
+        button.setPadding(dp(12), dp(10), dp(12), dp(10));
+        button.refreshDrawableState();
         button.setTextColor(new ColorStateList(
                 new int[][] {{-android.R.attr.state_enabled}, {}}, new int[] {MUTED, INK}));
     }
-    private void tool(int value) { if (!working && !writing) { tab = value; placingAction = false; refresh(); } }
+    private void tool(int value) { if (!working && !writing) { tab = value; placingAction = false; movingJoystick = false; refresh(); } }
     private void refresh() {
+        dismissTouchRateHelp();
         tools.removeAllViews();
         boardButton.setEnabled(map != null);
         for (int i = 0; i < sections.length; i++) styleButton(sections[i], tab == i, false);
@@ -139,7 +174,7 @@ public final class LayoutActivity extends Activity {
         boolean editingStart = editCameraStart || !map.cameraBoundsEnabled;
         int canvasTool = tab;
         if (tab == 1) canvasTool = editingStart ? LayoutCanvas.CAMERA_START : LayoutCanvas.CAMERA_BOUNDS;
-        canvas.tool(canvasTool, selected, placingAction);
+        canvas.tool(canvasTool, selected, placingAction, movingJoystick);
         description.setText(name + "  ·  " + map.width + " × " + map.height);
         styleButton(button(tools, "触控方向 · " + ROTATIONS[map.rotation + 1], this::rotation),
                 false, map.rotation < 0);
@@ -148,7 +183,14 @@ public final class LayoutActivity extends Activity {
         }
         switch (tab) {
             case 0 -> {
-                tools.addView(text("摇杆 · 在画面上点按或拖动以放置中心", 14, INK));
+                styleButton(button(tools, movingJoystick ? "移动摇杆 · 开" : "移动摇杆 · 关", () -> {
+                    movingJoystick = !movingJoystick;
+                    feedback(movingJoystick ? "移动摇杆已打开：在画面上点按或拖动中心。" : "移动摇杆已关闭。");
+                    refresh();
+                }), movingJoystick, false);
+                tools.addView(text(movingJoystick
+                        ? "在画面上点按或拖动以移动摇杆中心；再次点击按钮关闭。"
+                        : "摇杆位置已锁定；点“移动摇杆”打开后再调整。", 14, INK));
                 LinearLayout keys = new LinearLayout(this); tools.addView(keys);
                 String[] labels = {"上", "左", "下", "右"};
                 for (int i = 0; i < 4; i++) {
@@ -168,7 +210,9 @@ public final class LayoutActivity extends Activity {
                                 v -> map.sprintExtra = v / 100));
                 button(tools, "摇杆随机起点范围（%） · " + readable(map.joystickStart), () ->
                         number("摇杆随机起点范围（%）", map.joystickStart, 0, 90, v -> map.joystickStart = v));
-                tools.addView(text("黄色虚线圈表示随机起点范围，设为 0 时从中心起步。", 12, MUTED));
+                button(tools, "摇杆终点随机范围（%） · " + readable(map.joystickEnd), () ->
+                        number("摇杆终点随机范围（%）", map.joystickEnd, 0, 90, v -> map.joystickEnd = v));
+                tools.addView(text("黄色虚线圈表示随机起点范围，也是本次摇杆范围的中心；设为 0 时从配置中心起步。终点随机按摇杆半径向内缩短。", 12, MUTED));
                 button(tools, "途中扰动角度（°） · " + map.joystickAngle, () ->
                         number("途中扰动角度（°）", map.joystickAngle, 0, 30, v -> map.joystickAngle = (int) Math.round(v)));
                 button(tools, "途中扰动幅度（%） · " + map.joystickAmplitude, () ->
@@ -215,10 +259,27 @@ public final class LayoutActivity extends Activity {
                 button(tools, "停止后松开 · " + interval(map.cameraIdleLow, map.cameraIdleHigh) + " ms",
                         () -> interval("停止后松开（毫秒）", map.cameraIdleLow, map.cameraIdleHigh, 16, 2000,
                                 (low, high) -> { map.cameraIdleLow = low; map.cameraIdleHigh = high; }));
+                LinearLayout rateRow = new LinearLayout(this);
+                rateRow.setGravity(Gravity.CENTER_VERTICAL);
+                compact(rateRow, "触点移动上报频率 · " + map.touchRateHz + " Hz", this::chooseTouchRate);
+                TextView rateHelp = text("?", 14, INK);
+                rateHelp.setGravity(Gravity.CENTER);
+                rateHelp.setContentDescription("触点移动上报频率说明");
+                rateHelp.setFocusable(true);
+                GradientDrawable circle = new GradientDrawable();
+                circle.setShape(GradientDrawable.OVAL);
+                circle.setColor(Color.TRANSPARENT);
+                circle.setStroke(dp(1), MUTED);
+                rateHelp.setBackground(circle);
+                rateHelp.setOnClickListener(this::showTouchRateHelp);
+                LinearLayout.LayoutParams helpSize = new LinearLayout.LayoutParams(dp(32), dp(32));
+                helpSize.setMargins(dp(6), 0, 0, 0);
+                rateRow.addView(rateHelp, helpSize);
+                tools.addView(rateRow);
                 tools.addView(text("有误触时开启滑动边界。视角起点范围必须设置。", 12, MUTED));
             }
             case 2 -> {
-                if (placingAction) tools.addView(text("在画面上点按需要触屏的位置。", 14, INK));
+                if (placingAction) tools.addView(text("在画面上点按或拖动以放置/移动触点；再次点击按钮关闭。", 14, INK));
                 button(tools, selected < 0 ? "选取动作（" + map.actions.size() + "）" : "当前动作 · " + actionLabel(selected),
                         this::selectAction);
                 LinearLayout row = new LinearLayout(this); tools.addView(row);
@@ -229,12 +290,17 @@ public final class LayoutActivity extends Activity {
                 if (selected >= 0) {
                     Keymap.Action action = map.actions.get(selected);
                     button(tools, "动作功能 · " + ruleLabel(action), () -> chooseRule(action));
-                    styleButton(button(tools, placingAction ? "取消放置" : action.placed ? "移动触点" : "放置触点",
-                            () -> {
-                                placingAction = !placingAction;
-                                if (placingAction) feedback("请在画面上点按要放置触点的位置。");
-                                refresh();
-                            }), placingAction, false);
+                    String moveLabel = action.placed
+                            ? (placingAction ? "移动触点 · 开" : "移动触点 · 关")
+                            : (placingAction ? "放置触点 · 开" : "放置触点");
+                    styleButton(button(tools, moveLabel, () -> {
+                        placingAction = !placingAction;
+                        if (placingAction) feedback(action.placed
+                                ? "移动触点已打开：在画面上点按或拖动触点。"
+                                : "放置触点已打开：在画面上点按或拖动放置位置。");
+                        else feedback(action.placed ? "移动触点已关闭。" : "放置触点已关闭。");
+                        refresh();
+                    }), placingAction, false);
                     if (action.placed) {
                         button(tools, "点击范围 · " + readable(action.radiusMm) + " mm", () ->
                                 number("点击范围半径（毫米，0=单点）", action.radiusMm, 0, 10, v -> action.radiusMm = v));
@@ -348,6 +414,7 @@ public final class LayoutActivity extends Activity {
             case 3 -> "呼出 / 隐藏鼠标";
             case 4 -> "连点 " + interval(action.gapLow, action.gapHigh) + " ms";
             case 8 -> "宏 " + action.steps.size() + " 步";
+            case 16 -> "鼠标控制触点";
             default -> action.placed ? "普通触控" : "未设置";
         };
     }
@@ -357,8 +424,10 @@ public final class LayoutActivity extends Activity {
                 action.placed ? "普通触控" : "无动作", "呼出鼠标", "隐藏鼠标", "呼出 / 隐藏鼠标"));
         if (unique && action.placed) labels.add("连点");
         if (unique) labels.add("宏");
-        int checked = labels.indexOf(action.ruleType == 4 ? "连点" : action.ruleType == 8 ? "宏" :
-                labels.get(cursorRule(action.key)));
+        if (unique && action.placed) labels.add("鼠标控制触点");
+        String current = action.ruleType == 4 ? "连点" : action.ruleType == 8 ? "宏" :
+                action.ruleType == 16 ? "鼠标控制触点" : labels.get(cursorRule(action.key));
+        int checked = labels.indexOf(current);
         new AlertDialog.Builder(this).setTitle("动作功能").setSingleChoiceItems(labels.toArray(String[]::new), checked, (dialog, which) -> {
             dialog.dismiss();
             if (labels.get(which).equals("连点")) {
@@ -366,6 +435,9 @@ public final class LayoutActivity extends Activity {
                         (a, b) -> { action.ruleType = 4; action.gapLow = a; action.gapHigh = b; });
             } else if (labels.get(which).equals("宏")) {
                 chooseMacroSteps(action);
+            } else if (labels.get(which).equals("鼠标控制触点")) {
+                action.ruleType = 16;
+                changed(); refresh();
             } else { setCursorRule(action, which); changed(); refresh(); }
         }).setNegativeButton("取消", null).show();
     }
@@ -445,7 +517,54 @@ public final class LayoutActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("选择奔跑键")
                 .setItems(available.stream().map(Keymap::keyLabel).toArray(String[]::new), (d, index) -> {
                     map.sprintKey = available.get(index); changed(); refresh();
-                }).show();
+        }).show();
+    }
+    private void chooseTouchRate() {
+        int[] rates = {125, 250, 500, 1000};
+        String[] labels = {"125 Hz", "250 Hz", "500 Hz", "1000 Hz（原有）"};
+        int checked = 0;
+        for (int i = 0; i < rates.length; i++) if (rates[i] == map.touchRateHz) checked = i;
+        new AlertDialog.Builder(this).setTitle("触点移动上报频率")
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    map.touchRateHz = rates[which];
+                    dialog.dismiss();
+                    changed(); refresh();
+                }).setNegativeButton("取消", null).show();
+    }
+    private void showTouchRateHelp(View anchor) {
+        if (rateHelpPopup != null && rateHelpPopup.isShowing()) {
+            rateHelpPopup.dismiss();
+            return;
+        }
+        TextView message = text("如果长时间操作后转向逐渐变卡或不顺滑，就调低。如果想要高鼠标回报率，那么请在感觉卡顿时同时松开所有按键以及停止鼠标滑动，一瞬间即可。", 14, INK);
+        int pad = dp(12);
+        message.setPadding(pad, pad, pad, pad);
+        message.setLineSpacing(0, 1.15f);
+        GradientDrawable bubble = new GradientDrawable();
+        bubble.setColor(NORMAL);
+        bubble.setCornerRadius(dp(10));
+        message.setBackground(bubble);
+        int width = Math.min(dp(320), getResources().getDisplayMetrics().widthPixels - dp(32));
+        PopupWindow popup = new PopupWindow(message, width, ViewGroup.LayoutParams.WRAP_CONTENT, true);
+        message.setOnClickListener(view -> popup.dismiss());
+        popup.setOutsideTouchable(true);
+        popup.setFocusable(true);
+        popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        popup.setOnDismissListener(() -> {
+            if (rateHelpPopup == popup) rateHelpPopup = null;
+        });
+        rateHelpPopup = popup;
+        int[] location = new int[2];
+        anchor.getLocationOnScreen(location);
+        int margin = dp(8);
+        int offset = Math.min(0, getResources().getDisplayMetrics().widthPixels - location[0] - width - margin);
+        popup.showAsDropDown(anchor, offset, dp(4));
+    }
+    private void dismissTouchRateHelp() {
+        if (rateHelpPopup != null) {
+            if (rateHelpPopup.isShowing()) rateHelpPopup.dismiss();
+            rateHelpPopup = null;
+        }
     }
     private void chooseCursorToggle() {
         ArrayList<String> available = new ArrayList<>(Keymap.KEYS.keySet());
@@ -529,6 +648,7 @@ public final class LayoutActivity extends Activity {
     private void useImage(LayoutFiles.Screenshot image, boolean replace) {
         int width = image.bitmap().getWidth(), height = image.bitmap().getHeight();
         placingAction = false;
+        movingJoystick = false;
         if (replace) { map = new Keymap(width, height); name = "未命名配置"; selected = -1; }
         else {
             if ((width > height) != (map.width > map.height)) map.rotation = -1;
@@ -551,6 +671,7 @@ public final class LayoutActivity extends Activity {
             if (item == null) { feedback("先截一张游戏画面，再点「导入截图」。"); return; }
             map = item.map();
             placingAction = false;
+            movingJoystick = false;
             float dpi = getResources().getDisplayMetrics().xdpi;
             if (dpi >= 72) map.displayDpi = dpi;
             picture = item.preview(); name = label; refresh();
@@ -643,8 +764,8 @@ public final class LayoutActivity extends Activity {
         state.putString("name", name); state.putInt("tab", tab); state.putInt("selected", selected);
         state.putBoolean("editCameraStart", editCameraStart);
     }
-    @Override protected void onStop() { persistDraft(); super.onStop(); }
+    @Override protected void onStop() { dismissTouchRateHelp(); persistDraft(); super.onStop(); }
     @Override protected void onDestroy() {
-        destroyed = true; writer.close(); super.onDestroy();
+        destroyed = true; dismissTouchRateHelp(); writer.close(); super.onDestroy();
     }
 }

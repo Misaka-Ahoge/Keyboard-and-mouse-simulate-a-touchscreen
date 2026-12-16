@@ -29,6 +29,7 @@ struct Profile {
   uint8_t sprintKey;
   float sprintExtra;
   Point center, low, high, cameraStartLow, cameraStartHigh;
+  uint8_t touchIntervalMs = 1;
   mapping::Motion motion;
   Binding actions[maxActions];
   mapping::Rule rules[maxActions];
@@ -58,9 +59,13 @@ int automation = -1;
 uint8_t automationStep = 0;
 bool automationDown = false;
 uint32_t automationNextAt = 0;
-Point joyPoint = {}, viewPoint = {}, pending = {};
+Point joyPoint = {}, joyCenter = {}, viewPoint = {}, pending = {};
+float joyRangeScale = 1.f;
 uint32_t keyboardPackets = 0, mousePackets = 0;
 uint32_t lastCameraMotion = 0, cameraIdleReleases = 0;
+uint32_t wheelUpUntil = 0, wheelDownUntil = 0;
+constexpr uint32_t WheelPulseMs = 50;
+Point dragPoint[maxActions] = {};
 uint16_t cameraIdleMs = 80;
 bool cameraInputActive = false;
 constexpr uint8_t cursorId = 3;
@@ -78,8 +83,8 @@ bool uniqueAction(const Profile &value, uint8_t index) {
   return true;
 }
 
-bool decodeOptions(const uint8_t *p, size_t n, Profile &out, bool hasHoldOptions) {
-  const size_t ruleCountOffset = hasHoldOptions ? 23 : 17;
+bool decodeOptions(const uint8_t *p, size_t n, Profile &out, bool hasHoldOptions, bool hasExtraOptions) {
+  const size_t ruleCountOffset = (hasHoldOptions ? 23 : 17) + (hasExtraOptions ? 2 : 0);
   if (n <= ruleCountOffset) return false;
   auto &m = out.motion;
   m.joyStartPercent = p[0]; m.joyAngle = p[1]; m.joyAmplitude = p[2]; m.toggle = p[3]; m.cameraBounds = p[4];
@@ -93,10 +98,18 @@ bool decodeOptions(const uint8_t *p, size_t n, Profile &out, bool hasHoldOptions
     if (m.joyHoldAngle > 30 || m.joyHoldAmplitude > 30 || !mapping::valid(m.joyHoldInterval, 10, 500))
       return false;
   }
-  if (m.joyStartPercent > 99 || m.joyAngle > 30 || m.joyAmplitude > 30 ||
+  if (m.joyStartPercent > 99 || m.joyEndPercent > 90 || m.joyAngle > 30 || m.joyAmplitude > 30 ||
       m.toggle < 4 || m.toggle >= 0xA0 || m.cameraBounds > 1 || !mapping::valid(m.joyInterval, 10, 500) ||
       !mapping::valid(m.turnDuration, 0, 500) || !mapping::valid(m.cameraIdle, 16, 2000))
     return false;
+  if (hasExtraOptions) {
+    if (!hasHoldOptions) return false;
+    const uint8_t interval = p[ruleCountOffset - 2];
+    const uint8_t joyEnd = p[ruleCountOffset - 1];
+    if ((interval != 1 && interval != 2 && interval != 4 && interval != 8) || joyEnd > 90) return false;
+    out.touchIntervalMs = interval;
+    m.joyEndPercent = joyEnd;
+  }
   for (auto key : out.directions) if (key == m.toggle) return false;
   if (out.sprintKey == m.toggle) return false;
   for (uint8_t i = 0; i < out.count; ++i)
@@ -113,6 +126,11 @@ bool decodeOptions(const uint8_t *p, size_t n, Profile &out, bool hasHoldOptions
       uint8_t first = 0;
       while (out.actions[first].key != out.actions[index].key) ++first;
       out.cursorRules[first] |= type;
+      continue;
+    }
+    if (type == mapping::MouseDrag) {
+      if (!uniqueAction(out, index) || !out.actions[index].placed() || n - offset < 5) return false;
+      offset += 5;
       continue;
     }
     if (!uniqueAction(out, index) ||
@@ -148,9 +166,9 @@ void reportStatus() {
                 unsigned(cursorRequested && !cursorGeometry.width),
                 unsigned(cursorRequested && cursorGeometry.width), unsigned(cursorDown),
                 unsigned(cursorConnectedWhileMapping));
-  Serial.printf("PM2 OPTIONS build=1.3.6-cursor-fix joy_start=%u idle=%u-%u toggle=%u cursor_moves=%lu cursor_sent=%lu cursor_deferred=%lu\n",
+  Serial.printf("PM2 OPTIONS build=1.3.7-touch-rate joy_start=%u idle=%u-%u touch_ms=%u toggle=%u cursor_moves=%lu cursor_sent=%lu cursor_deferred=%lu\n",
                 unsigned(profile.motion.joyStartPercent), unsigned(profile.motion.cameraIdle.low),
-                unsigned(profile.motion.cameraIdle.high), unsigned(profile.motion.toggle),
+                unsigned(profile.motion.cameraIdle.high), unsigned(profile.touchIntervalMs), unsigned(profile.motion.toggle),
                 static_cast<unsigned long>(cursorMoves), static_cast<unsigned long>(cursorSends),
                 static_cast<unsigned long>(cursorDeferrals));
   Serial.printf("PM2 STORAGE ready=%u bytes=%u loaded=%u\n",
@@ -160,7 +178,7 @@ void reportStatus() {
 }
 
 bool decodeProfile(const uint8_t *p, size_t n, Profile &out) {
-  if (n < headerSize || p[0] < 1 || p[0] > 16 || p[1] > 3) return false;
+  if (n < headerSize || p[0] < 1 || p[0] > 18 || p[1] > 3) return false;
   const bool extended = p[0] >= 9;
   const bool modern = p[0] >= 5;
   const bool hasRadius = p[0] >= 3;
@@ -185,6 +203,7 @@ bool decodeProfile(const uint8_t *p, size_t n, Profile &out) {
     if (!p[i] || (!unplaced && (x > axisMax || y > axisMax || radius > axisMax))) return false;
   }
   out = {};
+  out.touchIntervalMs = 1;
   out.rotation = p[1]; out.width = w; out.height = h;
   memcpy(out.directions, p + 6, 4);
   out.center = {float(pm::u16(p + 10)), float(pm::u16(p + 12))};
@@ -220,7 +239,7 @@ bool decodeProfile(const uint8_t *p, size_t n, Profile &out) {
     }
   }
   if (!extended) return true;
-  if (!decodeOptions(p + baseEnd, n - baseEnd, out, p[0] >= 13)) return false;
+  if (!decodeOptions(p + baseEnd, n - baseEnd, out, p[0] >= 13, p[0] >= 17)) return false;
   if (!out.motion.cameraBounds) {
     out.low = {0, 0};
     out.high = {float(axisMax), float(axisMax)};
@@ -241,6 +260,7 @@ void releaseLocal() {
   automation = -1;
   automationDown = false;
   tapCount = 0;
+  wheelUpUntil = wheelDownUntil = 0;
   keyArmed = mouseArmed = false;
 }
 
@@ -374,7 +394,30 @@ Point actionPoint(const Binding &b) {
 bool bindingDown(const Binding &b) {
   if (b.key >= 0xB0 && b.key <= 0xB4)
     return mouseArmed && (mouseButtons & (1 << (b.key - 0xB0)));
+  if (b.key == 0xB5)
+    return mouseArmed && wheelUpUntil && int32_t(wheelUpUntil - millis()) > 0;
+  if (b.key == 0xB6)
+    return mouseArmed && wheelDownUntil && int32_t(wheelDownUntil - millis()) > 0;
   return keyArmed && keyDown(b.key);
+}
+
+bool mouseDragHeld() {
+  for (uint8_t i = 0; i < profile.count; ++i)
+    if (profile.rules[i].type == mapping::MouseDrag && bindingDown(profile.actions[i])) return true;
+  return false;
+}
+
+void moveDragTouches(int16_t dx, int16_t dy) {
+  for (uint8_t i = 0; i < profile.count; ++i) {
+    if (profile.rules[i].type != mapping::MouseDrag || states[i] != 1) continue;
+    Point next = {
+      constrain(dragPoint[i].x + dx * profile.speedX * axisMax / profile.width, 0.f, float(axisMax)),
+      constrain(dragPoint[i].y + dy * profile.speedY * axisMax / profile.height, 0.f, float(axisMax))
+    };
+    if ((next.x != dragPoint[i].x || next.y != dragPoint[i].y) &&
+        emit(2, i + 4, next, profile.rotation))
+      dragPoint[i] = next;
+  }
 }
 
 void updateAutomation() {
@@ -443,7 +486,7 @@ bool updateButtons() {
       duplicateHeld[i] = pressed;
       continue;
     }
-    if (type >= mapping::Repeat) {
+    if (type == mapping::Repeat || type == mapping::Macro) {
       if (pressed && !automationHeld[i] && automation < 0) {
         automation = i;
         automationStep = 0;
@@ -481,6 +524,7 @@ bool updateButtons() {
   for (uint8_t i = 0; i < profile.count; ++i) if (down[i] && !states[i]) {
     auto &b = profile.actions[i];
     Point point = actionPoint(b);
+    if (profile.rules[i].type == mapping::MouseDrag) dragPoint[i] = point;
     states[i] = (count < 8 && emit(0, i + 4, point, profile.rotation)) ? 1 : 2;
     count += states[i] == 1;
   }
@@ -504,15 +548,25 @@ void updateJoystick() {
   float magnitude = sprint ? 1.f + profile.sprintExtra : 1.f;
   if (dx && dy) magnitude *= 0.70710678f;
   const uint32_t now = millis();
+  const float radius = axisMax * profile.radius * min(profile.width, profile.height);
+  const float radiusX = radius / profile.width;
+  const float radiusY = radius / profile.height;
   if (!joystick) {
-    joyPoint = profile.center;
+    joyCenter = profile.center;
     if (profile.motion.joyStartPercent) {
       float angle = random(1000000) * 0.000006283185307f;
-      float distance = sqrtf(random(1000000) * .000001f) * axisMax * profile.radius *
-                       min(profile.width, profile.height) * profile.motion.joyStartPercent / 100;
-      joyPoint.x += cosf(angle) * distance / profile.width;
-      joyPoint.y += sinf(angle) * distance / profile.height;
+      float distance = sqrtf(random(1000000) * .000001f) * radius *
+                       profile.motion.joyStartPercent / 100;
+      joyCenter.x += cosf(angle) * distance / profile.width;
+      joyCenter.y += sinf(angle) * distance / profile.height;
     }
+    // The random start is the new centre of the joystick range. Keep the
+    // whole range inside the screen instead of clipping the far side.
+    joyCenter.x = constrain(joyCenter.x, radiusX, float(axisMax) - radiusX);
+    joyCenter.y = constrain(joyCenter.y, radiusY, float(axisMax) - radiusY);
+    joyRangeScale = profile.motion.joyEndPercent
+      ? 1.f - random(profile.motion.joyEndPercent + 1) / 100.f : 1.f;
+    joyPoint = joyCenter;
     if (!emit(0, 1, joyPoint)) return;
     joystick = true;
     joyMotion.begin(now, random(24000), profile.motion);
@@ -520,10 +574,11 @@ void updateJoystick() {
   joyMotion.aim({magnitude * dx, magnitude * dy}, now);
   if (!joyMotion.sampleDue(now)) return;
   const auto offset = joyMotion.position(now, sprint);
-  const float radius = axisMax * profile.radius * min(profile.width, profile.height);
+  const float rangeX = radiusX * joyRangeScale;
+  const float rangeY = radiusY * joyRangeScale;
   Point next = {
-    float(lroundf(constrain(profile.center.x + radius * offset.x / profile.width, 0.f, float(axisMax)))),
-    float(lroundf(constrain(profile.center.y + radius * offset.y / profile.height, 0.f, float(axisMax))))
+    float(lroundf(constrain(joyCenter.x + rangeX * offset.x, 0.f, float(axisMax)))),
+    float(lroundf(constrain(joyCenter.y + rangeY * offset.y, 0.f, float(axisMax))))
   };
   if (next.x != joyPoint.x || next.y != joyPoint.y) {
     if (emit(2, 1, next)) joyPoint = next;
@@ -581,6 +636,7 @@ bool saveProfile(const uint8_t *p, size_t n) {
   {
     closeCursor();
     releaseLocal(); profile = decoded; hasProfile = true;
+    touch.setMoveIntervalMs(profile.touchIntervalMs);
     if (mode == pm::Local) touch.setRotation(profile.rotation);
   }
   return true;
@@ -631,8 +687,11 @@ void packet(uint8_t type, const uint8_t *p, size_t n) {
           updateCursorInput(int16_t(pm::u16(p + 1)), int16_t(pm::u16(p + 3)), cursorLeft);
       } else if (!paused && mouseArmed && touch.recover()) {
         const int16_t dx = int16_t(pm::u16(p + 1)), dy = int16_t(pm::u16(p + 3));
-        // Periodic mouse state and button-only packets do not extend a drag.
-        if (dx || dy) {
+        if (mouseDragHeld()) {
+          pending = {};
+          if (dx || dy) moveDragTouches(dx, dy);
+        } else if (dx || dy) {
+          // Periodic mouse state and button-only packets do not extend a drag.
           uint32_t now = millis();
           if (!cameraInputActive || now - lastCameraMotion >= cameraIdleMs) {
             cameraIdleMs = profile.motion.cameraIdle.sample();
@@ -644,6 +703,11 @@ void packet(uint8_t type, const uint8_t *p, size_t n) {
         }
         updateButtons();
       }
+    }
+    else if (type == pm::Wheel && n == 1) {
+      const int8_t delta = int8_t(p[0]);
+      if (delta > 0) wheelUpUntil = millis() + WheelPulseMs;
+      else if (delta < 0) wheelDownUntil = millis() + WheelPulseMs;
     }
   }
 }
@@ -659,6 +723,7 @@ void setup() {
     auto n = profileStore.load(saved);
     storedProfileBytes = n;
     if (n) hasProfile = decodeProfile(saved, n, profile);
+    if (hasProfile) touch.setMoveIntervalMs(profile.touchIntervalMs);
   }
   hid.begin();
   USB.productName("USB Touchscreen");

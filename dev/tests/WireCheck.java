@@ -23,6 +23,11 @@ final class WireCheck {
             byte[] wire = copy.wire();
             assert wire[0] == (dual ? 16 : 15);
             Files.write(Path.of(args[0], dual ? "dual.bin" : "single.bin"), wire);
+            copy.touchRateHz = 250;
+            byte[] rateWire = copy.wire();
+            assert rateWire[0] == (dual ? 18 : 17);
+            assert rateWire.length == wire.length + 2;
+            Files.write(Path.of(args[0], dual ? "rate-dual.bin" : "rate-single.bin"), rateWire);
         }
     }
 }

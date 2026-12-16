@@ -27,7 +27,7 @@ bool hadAnyKeyboard = false, hadMouse = false;
 uint32_t keyboardReports = 0, mouseReports = 0;
 uint32_t keyboardSlotReports[KeyboardSlots] = {};
 
-constexpr char BuildVersion[] = "PM1 BUILD 1.3.11-hid-rearm";
+constexpr char BuildVersion[] = "PM1 BUILD 1.3.12-wheel";
 struct RecoveryRecord {
   uint32_t signature, count, stallMs, haltMask;
 };
@@ -176,6 +176,10 @@ void onMouse(int16_t x, int16_t y, uint8_t buttons, int8_t wheel, void *) {
   bool changed = mouseButtons != buttons;
   mouseButtons = buttons;
   if (!pcMode && (changed || x || y)) sendMouse(x, y);
+  if (!pcMode && wheel) {
+    const uint8_t value = uint8_t(wheel);
+    pm::send(boardUart, pm::Wheel, &value, 1);
+  }
   mouse.clear();
 }
 
