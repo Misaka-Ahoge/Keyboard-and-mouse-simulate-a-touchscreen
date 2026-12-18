@@ -3,6 +3,7 @@ package local.phonemirror.viewer;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
@@ -14,6 +15,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
@@ -26,6 +28,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class LayoutActivity extends Activity {
+    private static final String PROJECT_URL = "https://github.com/Misaka-Ahoge/Keyboard-and-mouse-simulate-a-touchscreen";
+    private static final String QQ_GROUP = "1135794721";
     private static final int IMPORT = 1, IMAGE = 2, EXPORT = 3, BLUETOOTH = 4;
     private static final int INK = 0xffeaf0fb, MUTED = 0xffa5b8d4, BG = 0xff0e1625;
     private static final int SELECTED = 0xff345ead, INCOMPLETE = 0xffa93242, NORMAL = 0xff27364d;
@@ -80,6 +84,25 @@ public final class LayoutActivity extends Activity {
         button.setOnClickListener(v -> action.run()); parent.addView(button); return button;
     }
     private void feedback(String message) { status.setText(message); }
+    private void showProjectInfo() {
+        new AlertDialog.Builder(this)
+                .setTitle("项目来源")
+                .setMessage("键鼠模拟触摸屏\n原作者：Misaka-Ahoge\nQQ 群：" + QQ_GROUP
+                        + "\n\nGitHub 仓库：\n" + PROJECT_URL)
+                .setNeutralButton("复制群号", (dialog, which) -> {
+                    android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("QQ 群号", QQ_GROUP));
+                })
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("打开仓库", (dialog, which) -> {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(PROJECT_URL)));
+                    } catch (ActivityNotFoundException unavailable) {
+                        Toast.makeText(this, "未找到可打开仓库链接的浏览器", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .show();
+    }
     private void build() {
         ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true); scroll.setBackgroundColor(BG);
         LinearLayout page = column(); page.setPadding(dp(14), dp(10), dp(14), dp(14)); scroll.addView(page);
@@ -91,8 +114,8 @@ public final class LayoutActivity extends Activity {
         setContentView(scroll);
         LinearLayout title = new LinearLayout(this);
         page.addView(title);
-        button(title, "返回", this::finish);
-        TextView heading = text("  单机映射", 24, INK); heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD); title.addView(heading);
+        TextView heading = text("键鼠映射配置", 24, INK); heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD); title.addView(heading);
+        button(title, "项目来源", this::showProjectInfo);
         description = text("从截图新建，或者打开已有的映射 JSON。", 14, MUTED); page.addView(description);
         LinearLayout filesBar = new LinearLayout(this); page.addView(filesBar);
         compact(filesBar, "打开", this::openMenu);
@@ -290,6 +313,12 @@ public final class LayoutActivity extends Activity {
                 if (selected >= 0) {
                     Keymap.Action action = map.actions.get(selected);
                     button(tools, "动作功能 · " + ruleLabel(action), () -> chooseRule(action));
+                    if (map.multiplePoints(action.key)) {
+                        Keymap.TapGap gap = map.tapGap(action.key);
+                        String mode = gap.low() == gap.high() ? "固定 " : "随机 ";
+                        button(tools, "同键触点间隔 · " + mode + interval(gap.low(), gap.high()) + " ms",
+                                () -> editTapGap(action.key, gap));
+                    }
                     String moveLabel = action.placed
                             ? (placingAction ? "移动触点 · 开" : "移动触点 · 关")
                             : (placingAction ? "放置触点 · 开" : "放置触点");
@@ -312,6 +341,7 @@ public final class LayoutActivity extends Activity {
                             .setNegativeButton("取消", null).setPositiveButton("删除", (d, w) -> {
                                 moveCursorRuleToSibling(action);
                                 map.actions.remove(selected);
+                                map.removeUnusedTapGaps();
                                 for (Keymap.Action binding : map.actions) {
                                     binding.steps.removeIf(step -> step == selected);
                                     binding.steps.replaceAll(step -> step > selected ? step - 1 : step);
@@ -368,6 +398,58 @@ public final class LayoutActivity extends Activity {
             } catch (NumberFormatException e) { second.setError("请输入有效范围。"); }
         });
     }
+    private void editTapGap(String key, Keymap.TapGap gap) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), 0, dp(20), 0);
+        android.widget.RadioGroup modes = new android.widget.RadioGroup(this);
+        modes.setOrientation(LinearLayout.HORIZONTAL);
+        android.widget.RadioButton fixed = new android.widget.RadioButton(this);
+        android.widget.RadioButton random = new android.widget.RadioButton(this);
+        fixed.setText("固定值");
+        random.setText("随机范围");
+        modes.addView(fixed);
+        modes.addView(random);
+        box.addView(modes);
+        LinearLayout fields = new LinearLayout(this);
+        box.addView(fields);
+        EditText low = new EditText(this), high = new EditText(this);
+        for (EditText field : new EditText[]{low, high}) {
+            field.setInputType(InputType.TYPE_CLASS_NUMBER);
+            field.setSelectAllOnFocus(true);
+            fields.addView(field, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        low.setText(String.valueOf(gap.low()));
+        high.setText(String.valueOf(gap.high()));
+        high.setHint("最大值");
+        high.setContentDescription("最大间隔（毫秒）");
+        modes.setOnCheckedChangeListener((group, id) -> {
+            boolean range = id == random.getId();
+            low.setHint(range ? "最小值" : "固定值");
+            low.setContentDescription(range ? "最小间隔（毫秒）" : "固定间隔（毫秒）");
+            high.setVisibility(range ? View.VISIBLE : View.GONE);
+            high.setError(null);
+        });
+        modes.check(gap.low() == gap.high() ? fixed.getId() : random.getId());
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(Keymap.keyLabel(key) + " · 同键触点间隔")
+                .setMessage("从上一个触点抬起到下一个按下，范围 10–5000 毫秒。随机模式下每次重新取值。")
+                .setView(box).setNegativeButton("取消", null).setPositiveButton("确定", null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            int a, b;
+            try { a = Integer.parseInt(low.getText().toString()); }
+            catch (NumberFormatException error) { a = 0; }
+            if (a < 10 || a > 5000) { low.setError("请输入 10–5000 的整数。"); return; }
+            b = a;
+            if (random.isChecked()) {
+                try { b = Integer.parseInt(high.getText().toString()); }
+                catch (NumberFormatException error) { b = 0; }
+                if (b <= a || b > 5000) { high.setError("最大值须大于最小值且不超过 5000。"); return; }
+            }
+            map.setTapGap(key, new Keymap.TapGap(a, b));
+            changed(); refresh(); dialog.dismiss();
+        });
+    }
     private String actionLabel(int index) {
         Keymap.Action action = map.actions.get(index);
         return (index + 1) + " · " + Keymap.keyLabel(action.key) + (action.placed ? "" : "（未放置）");
@@ -394,9 +476,9 @@ public final class LayoutActivity extends Activity {
         }
     }
     private void removeTouchPoint(Keymap.Action action) {
-        if (action.ruleType == 4 || map.actions.stream().anyMatch(
-                other -> other.ruleType == 8 && other.steps.contains(selected))) {
-            feedback("这个触点正用于连点或宏，请先修改对应的动作功能。");
+        String reason = map.touchRemovalBlock(action);
+        if (reason != null) {
+            feedback(reason);
             return;
         }
         new AlertDialog.Builder(this).setTitle("移除触点？")
@@ -502,6 +584,7 @@ public final class LayoutActivity extends Activity {
                 if (!binding.key.equals(key)) {
                     moveCursorRuleToSibling(binding);
                     binding.key = key;
+                    map.removeUnusedTapGaps();
                     if (binding.ruleType <= 3) setCursorRule(binding, cursorRule(key) | binding.ruleType);
                 }
             } else { selected = map.actions.size(); map.actions.add(new Keymap.Action(key)); }
@@ -641,7 +724,7 @@ public final class LayoutActivity extends Activity {
         }, "无法读取截图。请另选一张 PNG 或 JPEG。");
         else if (request == EXPORT && map != null) {
             Keymap snapshot = map.copy();
-            task("正在导出…", () -> { files.export(uri, snapshot); return true; }, ok -> feedback("已导出 JSON，可在电脑工作台打开。"),
+            task("正在导出…", () -> { files.export(uri, snapshot); return true; }, ok -> feedback("已导出 JSON，可用于备份或在其他设备导入。"),
                     "无法写入所选位置，请更换保存位置。");
         }
     }
@@ -726,7 +809,6 @@ public final class LayoutActivity extends Activity {
                     }).show();
             return;
         }
-        if (CastService.active) { boardStatus.setText("请先回到投屏页停止投屏，再写入单机配置。"); return; }
         final byte[] payload;
         try { payload = map.wire(); }
         catch (org.json.JSONException e) {

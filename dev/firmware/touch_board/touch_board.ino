@@ -1,12 +1,13 @@
 #include <Arduino.h>
 #include "WireLink.h"
-#include "TouchHid.h"
+#include "TouchManager.h"
 #include "ConfigBluetooth.h"
 #include "JoystickMotion.h"
 #include "ProfileStore.h"
 
 USBHID hid;
 TouchHid touch(hid);
+TouchManager contacts(touch);
 HardwareSerial &boardUart = Serial1;
 pm::Reader reader;
 pm::Reader diagnosticReader;
@@ -20,6 +21,7 @@ struct Binding {
   uint8_t key;
   uint16_t x, y, radius;
   bool repeatedTouch;
+  mapping::Interval tapGap{10, 10};
   bool placed() const { return x != unplacedAxis; }
 };
 struct Profile {
@@ -43,22 +45,41 @@ size_t storedProfileBytes = 0;
 size_t lastSaveBytes = 0, lastSaveVerified = 0;
 esp_err_t lastSaveError = ESP_OK;
 bool paused = false, keyArmed = false, mouseArmed = false;
-bool joystick = false, joyReleasePending = false, camera = false;
+bool joystick = false, camera = false;
+TouchOwner joyOwner, viewOwner, cursorOwner, tapOwner, actionOwners[maxActions];
+struct RemoteContact {
+  TouchOwner owner;
+  uint16_t x, y;
+  uint8_t id;
+  bool down;
+};
+RemoteContact remoteContacts[64] = {};
 JoystickMotion joyMotion;
 uint8_t keys[7] = {}, mouseButtons = 0;
-uint8_t states[maxActions] = {};
+bool actionDown[maxActions] = {};
 bool duplicateHeld[maxActions] = {};
 bool automationHeld[maxActions] = {};
 bool cursorRuleHeld[maxActions] = {};
 bool cursorSwitchPending = false, tapDown = false;
-uint8_t tapQueue[maxActions] = {}, tapCount = 0;
-uint32_t tapNextAt = 0;
+struct PendingTap {
+  uint32_t due;
+  uint8_t index;
+  bool blocked;
+};
+PendingTap tapQueue[maxActions] = {};
+uint8_t tapCount = 0, activeTap = 0;
+constexpr uint32_t TapLifetimeMs = 1000, MacroWaitMs = 1000;
+uint32_t tapOverflow = 0, tapExpired = 0, macroExpired = 0;
+uint32_t tapReleasedAt = 0;
+bool tapCooldown = false;
 constexpr uint8_t automationId = 64;
 constexpr uint8_t queuedTapId = 65;
-int automation = -1;
-uint8_t automationStep = 0;
-bool automationDown = false;
-uint32_t automationNextAt = 0;
+struct Automation {
+  uint32_t nextAt;
+  uint8_t step;
+  bool running, down;
+};
+Automation automation[maxActions] = {};
 Point joyPoint = {}, joyCenter = {}, viewPoint = {}, pending = {};
 float joyRangeScale = 1.f;
 uint32_t keyboardPackets = 0, mousePackets = 0;
@@ -83,7 +104,7 @@ bool uniqueAction(const Profile &value, uint8_t index) {
   return true;
 }
 
-bool decodeOptions(const uint8_t *p, size_t n, Profile &out, bool hasHoldOptions, bool hasExtraOptions) {
+bool decodeOptions(const uint8_t *p, size_t n, Profile &out, bool hasHoldOptions, bool hasExtraOptions, bool hasTapGaps) {
   const size_t ruleCountOffset = (hasHoldOptions ? 23 : 17) + (hasExtraOptions ? 2 : 0);
   if (n <= ruleCountOffset) return false;
   auto &m = out.motion;
@@ -146,6 +167,24 @@ bool decodeOptions(const uint8_t *p, size_t n, Profile &out, bool hasHoldOptions
       rule.steps[step] = p[offset++];
     }
   }
+  // v19/20 append one record per customized key, independent of cursor rules.
+  if (hasTapGaps) {
+    if (offset >= n) return false;
+    const uint8_t count = p[offset++];
+    if (!count || count > out.count / 2 || n - offset != size_t(count) * 5) return false;
+    for (uint8_t i = 0; i < count; ++i, offset += 5) {
+      const uint8_t key = p[offset];
+      mapping::Interval gap{pm::u16(p + offset + 1), pm::u16(p + offset + 3)};
+      if (!mapping::valid(gap, 10, 5000)) return false;
+      for (uint8_t j = 0; j < i; ++j) if (p[offset - 5 * (j+1)] == key) return false;
+      bool found = false;
+      for (uint8_t j = 0; j < out.count; ++j) {
+        auto &b = out.actions[j];
+        if (b.key == key && b.repeatedTouch) { b.tapGap = gap; found = true; }
+      }
+      if (!found) return false;
+    }
+  }
   return offset == n;
 }
 
@@ -155,6 +194,9 @@ void reportStatus() {
                 unsigned(paused), unsigned(keyArmed), unsigned(mouseArmed), static_cast<unsigned long>(keyboardPackets),
                 static_cast<unsigned long>(mousePackets), static_cast<unsigned long>(millis() - lastLink));
   touch.printStatus();
+  contacts.printStatus();
+  Serial.printf("PM2 PENDING tap_overflow=%lu tap_expired=%lu macro_expired=%lu\n",
+                (unsigned long)tapOverflow, (unsigned long)tapExpired, (unsigned long)macroExpired);
   Serial.printf("PM2 VIEW bounds=%.0f,%.0f,%.0f,%.0f gain=%.3f,%.3f joystick=%.0f,%.0f sprint=%u extra=%.3f\n",
                 profile.low.x, profile.low.y, profile.high.x, profile.high.y, profile.speedX, profile.speedY,
                 profile.center.x, profile.center.y, unsigned(profile.sprintKey), profile.sprintExtra);
@@ -166,7 +208,7 @@ void reportStatus() {
                 unsigned(cursorRequested && !cursorGeometry.width),
                 unsigned(cursorRequested && cursorGeometry.width), unsigned(cursorDown),
                 unsigned(cursorConnectedWhileMapping));
-  Serial.printf("PM2 OPTIONS build=1.3.7-touch-rate joy_start=%u idle=%u-%u touch_ms=%u toggle=%u cursor_moves=%lu cursor_sent=%lu cursor_deferred=%lu\n",
+  Serial.printf("PM2 OPTIONS build=1.3.10-tap-gap joy_start=%u idle=%u-%u touch_ms=%u toggle=%u cursor_moves=%lu cursor_sent=%lu cursor_deferred=%lu\n",
                 unsigned(profile.motion.joyStartPercent), unsigned(profile.motion.cameraIdle.low),
                 unsigned(profile.motion.cameraIdle.high), unsigned(profile.touchIntervalMs), unsigned(profile.motion.toggle),
                 static_cast<unsigned long>(cursorMoves), static_cast<unsigned long>(cursorSends),
@@ -178,7 +220,7 @@ void reportStatus() {
 }
 
 bool decodeProfile(const uint8_t *p, size_t n, Profile &out) {
-  if (n < headerSize || p[0] < 1 || p[0] > 18 || p[1] > 3) return false;
+  if (n < headerSize || p[0] < 1 || p[0] > 20 || p[1] > 3) return false;
   const bool extended = p[0] >= 9;
   const bool modern = p[0] >= 5;
   const bool hasRadius = p[0] >= 3;
@@ -239,7 +281,7 @@ bool decodeProfile(const uint8_t *p, size_t n, Profile &out) {
     }
   }
   if (!extended) return true;
-  if (!decodeOptions(p + baseEnd, n - baseEnd, out, p[0] >= 13, p[0] >= 17)) return false;
+  if (!decodeOptions(p + baseEnd, n - baseEnd, out, p[0] >= 13, p[0] >= 17, p[0] >= 19)) return false;
   if (!out.motion.cameraBounds) {
     out.low = {0, 0};
     out.high = {float(axisMax), float(axisMax)};
@@ -248,18 +290,21 @@ bool decodeProfile(const uint8_t *p, size_t n, Profile &out) {
 }
 
 void releaseLocal() {
-  touch.release();
-  joystick = joyReleasePending = camera = false;
+  contacts.reset();
+  joyOwner = viewOwner = cursorOwner = tapOwner = {};
+  cursorDown = cursorArmed = joystick = camera = false;
+  for (auto &owner : actionOwners) owner = {};
+  for (auto &remote : remoteContacts) remote = {};
   pending = {};
   cameraInputActive = false;
-  memset(states, 0, sizeof(states));
+  memset(actionDown, 0, sizeof(actionDown));
   memset(duplicateHeld, 0, sizeof(duplicateHeld));
   memset(automationHeld, 0, sizeof(automationHeld));
   memset(cursorRuleHeld, 0, sizeof(cursorRuleHeld));
   cursorSwitchPending = tapDown = false;
-  automation = -1;
-  automationDown = false;
+  for (auto &a : automation) a = {};
   tapCount = 0;
+  tapCooldown = false;
   wheelUpUntil = wheelDownUntil = 0;
   keyArmed = mouseArmed = false;
 }
@@ -275,7 +320,7 @@ void closeCursor() {
   if (!cursorRequested && !cursorConnectedWhileMapping) return;
   cursorConnectedWhileMapping = false;
   configBluetooth.closeCursor();
-  resetCursorInput();
+  if (cursorRequested) resetCursorInput();
 }
 
 void setMode(uint8_t next) {
@@ -299,11 +344,13 @@ bool keyDown(uint8_t code) {
   return false;
 }
 
-bool emit(uint8_t action, uint8_t id, Point p, uint8_t orientation) {
-  return touch.event(action, id, lroundf(constrain(p.x, 0.f, float(axisMax))),
-                     lroundf(constrain(p.y, 0.f, float(axisMax))), false, orientation);
+uint16_t coord(float value) { return lroundf(constrain(value, 0.f, float(axisMax))); }
+bool pressPoint(TouchOwner &owner, OwnerType type, uint8_t index, uint8_t id, Point p) {
+  return contacts.press(owner, type, index, id, coord(p.x), coord(p.y));
 }
-bool emit(uint8_t action, uint8_t id, Point p) { return emit(action, id, p, 0xFF); }
+bool movePoint(const TouchOwner &owner, Point p) {
+  return contacts.move(owner, coord(p.x), coord(p.y));
+}
 
 void setPaused(bool value) {
   paused = value;
@@ -333,15 +380,12 @@ void updateCursorInput(int16_t dx, int16_t dy, bool left) {
   if (moved) { cursorPoint = next; cursorDirty = true; ++cursorMoves; }
   // A button held while switching modes must be released before the first click.
   if (!cursorArmed) { cursorArmed = !left; return; }
-  if (cursorDown && moved && !emit(2, cursorId, cursorPoint)) {
-    cursorDown = cursorArmed = false;
-    return;
-  }
+  if (cursorDown && moved) movePoint(cursorOwner, cursorPoint);
   if (left && !cursorDown) {
-    cursorDown = emit(0, cursorId, cursorPoint);
-    cursorArmed = cursorDown;
-    cursorDirty = true;
-  } else if (!left && cursorDown && touch.tryReleaseContact(cursorId)) {
+    cursorDown = pressPoint(cursorOwner, OwnerType::Cursor, 0, cursorId, cursorPoint);
+    if (cursorDown) cursorDirty = true;
+  } else if (!left && cursorOwner) {
+    contacts.finish(cursorOwner);
     cursorDown = false;
     cursorDirty = true;
   }
@@ -364,7 +408,7 @@ void updateCursor() {
   }
   if (geometry.width != cursorGeometry.width || geometry.height != cursorGeometry.height ||
       geometry.rotation != cursorGeometry.rotation) {
-    touch.release();
+    contacts.finish(cursorOwner);
     cursorDown = cursorArmed = false;
     cursorGeometry = geometry;
     touch.setRotation(geometry.rotation);
@@ -409,64 +453,104 @@ bool mouseDragHeld() {
 
 void moveDragTouches(int16_t dx, int16_t dy) {
   for (uint8_t i = 0; i < profile.count; ++i) {
-    if (profile.rules[i].type != mapping::MouseDrag || states[i] != 1) continue;
+    if (profile.rules[i].type != mapping::MouseDrag || !actionDown[i]) continue;
     Point next = {
       constrain(dragPoint[i].x + dx * profile.speedX * axisMax / profile.width, 0.f, float(axisMax)),
       constrain(dragPoint[i].y + dy * profile.speedY * axisMax / profile.height, 0.f, float(axisMax))
     };
     if ((next.x != dragPoint[i].x || next.y != dragPoint[i].y) &&
-        emit(2, i + 4, next, profile.rotation))
+        movePoint(actionOwners[i], next))
       dragPoint[i] = next;
   }
 }
 
-void updateAutomation() {
-  if (automation < 0) return;
-  const auto &rule = profile.rules[automation];
+void stepAutomation(uint8_t index) {
+  auto &a = automation[index];
+  auto &owner = actionOwners[index];
+  const auto &rule = profile.rules[index];
   const bool repeat = rule.type == mapping::Repeat;
-  if (repeat && !bindingDown(profile.actions[automation])) {
-    if (!automationDown || touch.tryReleaseContact(automationId)) {
-      automation = -1;
-      automationDown = false;
-    }
+  const uint32_t now = millis();
+  if (int32_t(now - a.nextAt) < 0) return;
+  if (a.down) {
+    contacts.finish(owner);
+    a.down = false;
+    if (!repeat && ++a.step == rule.count) a.running = false;
+    else a.nextAt = now + rule.gap.sample();
     return;
   }
-  const uint32_t now = millis();
-  if (int32_t(now - automationNextAt) < 0) return;
-  if (automationDown) {
-    if (!touch.tryReleaseContact(automationId)) return;
-    automationDown = false;
-    if (!repeat && ++automationStep == rule.count) {
-      automation = -1;
-      return;
-    }
-    automationNextAt = now + rule.gap.sample();
-  } else {
-    const auto &target = profile.actions[repeat ? automation : rule.steps[automationStep]];
-    if (!emit(0, automationId, actionPoint(target))) return;
-    automationDown = true;
-    automationNextAt = now + 14;
+  if (!repeat && now - a.nextAt >= MacroWaitMs) {
+    contacts.finish(owner);
+    a = {};
+    ++macroExpired;
+    return;
   }
+  const auto &target = profile.actions[repeat ? index : rule.steps[a.step]];
+  if (!owner) dragPoint[index] = actionPoint(target);
+  a.down = pressPoint(owner, repeat ? OwnerType::Repeat : OwnerType::Macro,
+                      index, automationId, dragPoint[index]);
+  if (a.down) a.nextAt = now + 14;
+}
+
+void updateAutomation() {
+  for (uint8_t i = 0; i < profile.count; ++i)
+    if (automation[i].running) stepAutomation(i);
+}
+
+void enqueueTap(uint8_t index) {
+  if (tapCount >= maxActions) { ++tapOverflow; return; }
+  bool blocked = false;
+  for (uint8_t i = 0; i < tapCount; ++i)
+    if (profile.actions[tapQueue[i].index].key == profile.actions[index].key) { blocked = true; break; }
+  tapQueue[tapCount++] = {uint32_t(millis()), index, blocked};
 }
 
 void updateDuplicateTaps() {
-  if (!tapCount || int32_t(millis() - tapNextAt) < 0) return;
-  const uint8_t index = tapQueue[0];
-  if (!tapDown) {
-    if (!emit(0, queuedTapId, actionPoint(profile.actions[index]))) return;
-    tapDown = true;
+  const uint32_t now = millis();
+  if (tapCooldown && now - tapReleasedAt >= 10) tapCooldown = false;
+  if (!tapCount || tapCooldown) return;
+  // Pin a request once it owns a queue ticket. Before then, other keys
+  // can use ID 65 while this key is waiting for its configured interval.
+  if (!tapOwner) {
+    activeTap = 0;
+    while (activeTap < tapCount && (tapQueue[activeTap].blocked ||
+           int32_t(now - tapQueue[activeTap].due) < 0)) ++activeTap;
+    if (activeTap == tapCount) return;
+  }
+  const uint8_t index = tapQueue[activeTap].index;
+  const auto &binding = profile.actions[index];
+  const bool wheel = binding.key == 0xB5 || binding.key == 0xB6;
+  if (!tapDown && now - tapQueue[activeTap].due < (wheel ? WheelPulseMs : TapLifetimeMs)) {
+    if (!tapOwner) dragPoint[index] = actionPoint(binding);
+    tapDown = pressPoint(tapOwner, OwnerType::Tap, index, queuedTapId, dragPoint[index]);
     return;
   }
-  if (!touch.tryReleaseContact(queuedTapId)) return;
+  contacts.finish(tapOwner);
+  if (!tapDown) ++tapExpired;
+  tapReleasedAt = now;
+  tapCooldown = tapDown;
+  // Keep the original expiry of a later key press. If the first tap of
+  // a sequence expires, discard the rest of that sequence as well.
+  bool scheduled = false;
+  uint8_t write = activeTap;
+  for (uint8_t i = activeTap + 1; i < tapCount; ++i) {
+    auto &next = tapQueue[i];
+    if (!scheduled && profile.actions[next.index].key == binding.key) {
+      // Placement indices increase within a single press.
+      if (next.index > index) {
+        if (!tapDown) { ++tapExpired; continue; }
+        next.due = now + binding.tapGap.sample();
+      }
+      next.blocked = false;
+      scheduled = true;
+    }
+    tapQueue[write++] = next;
+  }
   tapDown = false;
-  for (uint8_t i = 1; i < tapCount; ++i) tapQueue[i - 1] = tapQueue[i];
-  --tapCount;
-  tapNextAt = millis() + 10;
+  tapCount = write;
 }
 
 bool updateButtons() {
   bool down[maxActions] = {};
-  bool releasingTouch = false;
   uint8_t releasedHideKeys[maxActions];
   uint8_t releasedHideCount = 0;
   for (uint8_t i = 0; i < profile.count; ++i) {
@@ -482,51 +566,44 @@ bool updateButtons() {
     }
     if (paused) continue;
     if (b.repeatedTouch) {
-      if (pressed && !duplicateHeld[i] && tapCount < maxActions) tapQueue[tapCount++] = i;
+      if (pressed && !duplicateHeld[i]) enqueueTap(i);
       duplicateHeld[i] = pressed;
       continue;
     }
     if (type == mapping::Repeat || type == mapping::Macro) {
-      if (pressed && !automationHeld[i] && automation < 0) {
-        automation = i;
-        automationStep = 0;
-        automationNextAt = millis();
+      if (!pressed && type == mapping::Repeat && automation[i].running) {
+        contacts.finish(actionOwners[i]);
+        automation[i] = {};
+      } else if (pressed && !automationHeld[i] && !automation[i].running) {
+        automation[i] = {uint32_t(millis()), 0, true, false};
       }
       automationHeld[i] = pressed;
       continue;
     }
     if (!b.placed()) continue;
     down[i] = pressed;
-    if (!down[i] && states[i]) {
-      if (states[i] == 1 && !touch.tryReleaseContact(i + 4)) {
-        releasingTouch = true;
-        continue;
-      }
-      states[i] = 0;
+    if (!down[i] && actionOwners[i]) {
+      contacts.finish(actionOwners[i]);
+      actionDown[i] = false;
     }
   }
   if (releasedHideCount) {
     // Switching modes clears queued touches, so add the taps after resuming.
     setPaused(false);
-    tapNextAt = millis();
     for (uint8_t i = 0; i < profile.count; ++i) {
       const auto &b = profile.actions[i];
-      if (b.placed() && memchr(releasedHideKeys, b.key, releasedHideCount)) tapQueue[tapCount++] = i;
+      if (b.placed() && memchr(releasedHideKeys, b.key, releasedHideCount)) enqueueTap(i);
     }
     return true;
   }
-  if (cursorSwitchPending && !tapCount && !releasingTouch) {
+  if (cursorSwitchPending && !tapCount) {
     setPaused(!paused);
     return true;
   }
-  uint8_t count = 0;
-  for (uint8_t i = 0; i < profile.count; ++i) count += states[i] == 1;
-  for (uint8_t i = 0; i < profile.count; ++i) if (down[i] && !states[i]) {
-    auto &b = profile.actions[i];
-    Point point = actionPoint(b);
-    if (profile.rules[i].type == mapping::MouseDrag) dragPoint[i] = point;
-    states[i] = (count < 8 && emit(0, i + 4, point, profile.rotation)) ? 1 : 2;
-    count += states[i] == 1;
+  for (uint8_t i = 0; i < profile.count; ++i) if (down[i] && !actionDown[i]) {
+    if (!actionOwners[i]) dragPoint[i] = actionPoint(profile.actions[i]);
+    const auto type = profile.rules[i].type == mapping::MouseDrag ? OwnerType::MouseDrag : OwnerType::Button;
+    actionDown[i] = pressPoint(actionOwners[i], type, i, i + 4, dragPoint[i]);
   }
   return false;
 }
@@ -535,12 +612,11 @@ void updateJoystick() {
   bool directions[4];
   bool any = false;
   for (int i = 0; i < 4; ++i) any |= directions[i] = keyArmed && keyDown(profile.directions[i]);
-  if (!any && joystick) joyReleasePending = true;
-  if (joyReleasePending) {
-    if (!touch.tryReleaseContact(1)) return;
-    joystick = joyReleasePending = false;
+  if (!any) {
+    contacts.finish(joyOwner);
+    joystick = false;
+    return;
   }
-  if (!any) return;
   const int dx = int(directions[3]) - directions[1];
   // S wins over W so W+S never accidentally triggers a forward sprint.
   const int dy = directions[2] ? 1 : directions[0] ? -1 : 0;
@@ -551,7 +627,7 @@ void updateJoystick() {
   const float radius = axisMax * profile.radius * min(profile.width, profile.height);
   const float radiusX = radius / profile.width;
   const float radiusY = radius / profile.height;
-  if (!joystick) {
+  if (!joyOwner) {
     joyCenter = profile.center;
     if (profile.motion.joyStartPercent) {
       float angle = random(1000000) * 0.000006283185307f;
@@ -567,7 +643,9 @@ void updateJoystick() {
     joyRangeScale = profile.motion.joyEndPercent
       ? 1.f - random(profile.motion.joyEndPercent + 1) / 100.f : 1.f;
     joyPoint = joyCenter;
-    if (!emit(0, 1, joyPoint)) return;
+  }
+  if (!joystick) {
+    if (!pressPoint(joyOwner, OwnerType::Joystick, 0, 1, joyPoint)) return;
     joystick = true;
     joyMotion.begin(now, random(24000), profile.motion);
   }
@@ -581,24 +659,20 @@ void updateJoystick() {
     float(lroundf(constrain(joyCenter.y + rangeY * offset.y, 0.f, float(axisMax))))
   };
   if (next.x != joyPoint.x || next.y != joyPoint.y) {
-    if (emit(2, 1, next)) joyPoint = next;
-    else joystick = false;
+    if (movePoint(joyOwner, next)) joyPoint = next;
   }
 }
 
 void updateCamera() {
   if (uint32_t(millis() - lastCameraMotion) >= cameraIdleMs) {
     pending = {};
-    // Retry if the USB queue is full instead of clearing other contacts.
-    if (camera && touch.tryReleaseContact(2)) {
-      camera = false;
-      ++cameraIdleReleases;
-    }
-    if (!camera) cameraInputActive = false;
+    contacts.finish(viewOwner);
+    if (camera) ++cameraIdleReleases;
+    camera = cameraInputActive = false;
     return;
   }
   if (fabsf(pending.x) < 0.5f * axisMax / profile.width && fabsf(pending.y) < 0.5f * axisMax / profile.height) return;
-  if (!camera) {
+  if (!viewOwner) {
     viewPoint = profile.cameraStartLow;
     if (profile.cameraStartHigh.x > viewPoint.x) {
       const float x = (random(1000000) + .5f) * .000001f;
@@ -606,19 +680,22 @@ void updateCamera() {
       viewPoint.x += (profile.cameraStartHigh.x - viewPoint.x) * x;
       viewPoint.y += (profile.cameraStartHigh.y - viewPoint.y) * y;
     }
-    camera = emit(0, 2, viewPoint);
+  }
+  if (!camera) {
+    camera = pressPoint(viewOwner, OwnerType::Camera, 0, 2, viewPoint);
     return;
   }
   float tx = pending.x ? ((pending.x > 0 ? profile.high.x : profile.low.x) - viewPoint.x) / pending.x : 1;
   float ty = pending.y ? ((pending.y > 0 ? profile.high.y : profile.low.y) - viewPoint.y) / pending.y : 1;
   float portion = min(1.f, min(tx, ty));
   if (portion < 0.00001f) {
-    if (touch.tryReleaseContact(2)) camera = false;
+    contacts.finish(viewOwner);
+    camera = false;
     return;
   }
   Point next = {constrain(viewPoint.x + pending.x * portion, profile.low.x, profile.high.x),
                 constrain(viewPoint.y + pending.y * portion, profile.low.y, profile.high.y)};
-  if (!emit(2, 2, next)) { camera = false; pending = {}; return; }
+  if (!movePoint(viewOwner, next)) return;
   viewPoint = next;
   pending = {pending.x * (1 - portion), pending.y * (1 - portion)};
 }
@@ -647,6 +724,36 @@ void config(const uint8_t *p, size_t n) {
   pm::send(boardUart, pm::Ack, &ok, 1);
 }
 
+void startRemote(RemoteContact &r) {
+  r.down = contacts.press(r.owner, OwnerType::Remote, r.id, r.id, r.x, r.y, 0);
+}
+
+void remoteEvent(uint8_t action, uint8_t id, uint16_t x, uint16_t y) {
+  RemoteContact *empty = nullptr;
+  for (auto &r : remoteContacts) {
+    if (!r.owner) { if (!empty) empty = &r; continue; }
+    if (r.id != id) continue;
+    if (action == 1) {
+      contacts.finish(r.owner);
+      r = {};
+    } else if (action == 2) {
+      if (r.down) contacts.move(r.owner, x, y);
+      else { r.x = x; r.y = y; }
+    }
+    return; // Repeated DOWN is idempotent, even while waiting.
+  }
+  if (action == 0 && empty) {
+    *empty = {{}, x, y, id, false};
+    startRemote(*empty);
+  }
+}
+
+bool serviceContacts() {
+  if (contacts.poll()) return true;
+  if (mode) releaseLocal();
+  return false;
+}
+
 void packet(uint8_t type, const uint8_t *p, size_t n) {
   if ((type == pm::PC || type == pm::Local) && !n) {
     lastLink = millis(); setMode(type); return;
@@ -656,8 +763,7 @@ void packet(uint8_t type, const uint8_t *p, size_t n) {
     if (type == pm::Config) config(p, n);
     else if (type == pm::Touch && n == 6 && p[0] <= 2 && pm::u16(p + 2) <= axisMax && pm::u16(p + 4) <= axisMax) {
       // The PC already sends natural-orientation coordinates.
-      touch.setRotation(0);
-      touch.event(p[0], p[1], pm::u16(p + 2), pm::u16(p + 4));
+      if (serviceContacts()) remoteEvent(p[0], p[1], pm::u16(p + 2), pm::u16(p + 4));
     }
   } else if (mode == pm::Local && hasProfile) {
     if (type == pm::Keyboard && n == sizeof(keys)) {
@@ -673,19 +779,19 @@ void packet(uint8_t type, const uint8_t *p, size_t n) {
         return;
       }
       if (!keyArmed && !memcmp(keys, "\0\0\0\0\0\0\0", sizeof(keys))) keyArmed = true;
-      if (touch.recover() && !updateButtons() && !paused) updateJoystick();
+      if (serviceContacts() && !updateButtons() && !paused) updateJoystick();
     } else if (type == pm::Mouse && n == 5) {
       ++mousePackets;
       mouseButtons = p[0];
       if (!mouseArmed && !mouseButtons) mouseArmed = true;
       if (paused) {
-        if (touch.recover() && updateButtons()) return;
+        if (!serviceContacts() || updateButtons()) return;
         bool cursorLeft = mouseButtons & 1;
         for (uint8_t i = 0; cursorLeft && i < profile.count; ++i)
           if (profile.actions[i].key == 0xB0 && (profile.cursorRules[i] & mapping::HideCursor)) cursorLeft = false;
         if (cursorRequested)
           updateCursorInput(int16_t(pm::u16(p + 1)), int16_t(pm::u16(p + 3)), cursorLeft);
-      } else if (!paused && mouseArmed && touch.recover()) {
+      } else if (!paused && mouseArmed && serviceContacts()) {
         const int16_t dx = int16_t(pm::u16(p + 1)), dy = int16_t(pm::u16(p + 3));
         if (mouseDragHeld()) {
           pending = {};
@@ -712,7 +818,20 @@ void packet(uint8_t type, const uint8_t *p, size_t n) {
   }
 }
 
+// Some N16R8 boards wire the onboard WS2812 to GPIO48, others to GPIO38.
+// This firmware does not use either pin; send one black frame and hold both
+// data lines low so the LED stays off after power-up.
+void clearOnboardRgb() {
+  rgbLedWrite(48, 0, 0, 0);
+  rgbLedWrite(38, 0, 0, 0);
+  pinMode(48, OUTPUT);
+  digitalWrite(48, LOW);
+  pinMode(38, OUTPUT);
+  digitalWrite(38, LOW);
+}
+
 void setup() {
+  clearOnboardRgb();
   Serial.begin(pm::PcBaud);
   pinMode(0, INPUT_PULLUP);
   boardUart.setRxBufferSize(2048);
@@ -739,14 +858,20 @@ void loop() {
   configBluetooth.tick(saveProfile);
   if (mode && millis() - lastLink >= pm::Timeout) setMode(0);
   updateCursor();
-  if (!touch.recover()) {
-    if (mode == pm::Local) releaseLocal();
+  if (!serviceContacts()) {
+    delay(1);
+    return;
+  }
+  if (mode == pm::PC) {
+    for (auto &r : remoteContacts) if (r.owner && !r.down) startRemote(r);
   } else if (mode == pm::Local && hasProfile) {
     if (!updateButtons() && !paused) {
       updateAutomation();
       updateDuplicateTaps();
       updateJoystick();
       if (mouseArmed) updateCamera();
+    } else if (paused && cursorRequested && cursorArmed && cursorOwner && !cursorDown) {
+      updateCursorInput(0, 0, mouseButtons & 1);
     }
   }
   delay(1);

@@ -7,6 +7,7 @@
 #include "TouchFrames.h"
 
 class TouchHid : public USBHIDDevice {
+  friend class TouchManager;
   static constexpr uint8_t Report = 1, Feature = 2;
   static constexpr uint16_t Limit = 32767;
   static constexpr uint8_t VirtualPressure = 128, VirtualContactSize = 16;
@@ -32,7 +33,7 @@ class TouchHid : public USBHIDDevice {
   struct Point { uint16_t x, y; uint8_t id, rotation; bool used; } active[TouchFrame::MaxContacts] = {};
   bool needsClear = false;
   TouchFrames frames;
-  uint32_t sent = 0, full = 0;
+  uint32_t sent = 0, full = 0, merged = 0;
   uint8_t rotation = 0;
   uint16_t moveIntervalMs = 1;
   uint32_t lastMoveAt = 0;
@@ -72,9 +73,10 @@ class TouchHid : public USBHIDDevice {
   }
 public:
   void printStatus() {
-    Serial.printf("PM2 TOUCH mounted=%u queued=%u sent=%lu full=%lu report_bytes=%u max_contacts=%u\n",
+    Serial.printf("PM2 TOUCH mounted=%u queued=%u sent=%lu full=%lu report_bytes=%u max_contacts=%u move_merge=%lu\n",
                   unsigned(tud_mounted()), unsigned(frames.size()), static_cast<unsigned long>(sent),
-                  static_cast<unsigned long>(full), TouchFrame::ReportBytes, TouchFrame::MaxContacts);
+                  static_cast<unsigned long>(full), TouchFrame::ReportBytes, TouchFrame::MaxContacts,
+                  static_cast<unsigned long>(merged));
   }
   explicit TouchHid(USBHID &h) : hid(h) { USBHID::addDevice(this, sizeof(descriptor)); }
   uint16_t _onGetDescriptor(uint8_t *out) override {
@@ -84,7 +86,10 @@ public:
     if (id != Feature || !n) return 0;
     out[0] = TouchFrame::MaxContacts; return 1;
   }
-  bool recover() {
+  void setRotation(uint8_t value) { rotation = value; }
+  void setMoveIntervalMs(uint16_t ms) { moveIntervalMs = ms ? ms : 1; }
+private:
+  bool recover(bool flushMoves = true) {
     if (!tud_mounted()) {
       frames.reset();
       for (auto &p : active) p.used = false;
@@ -93,7 +98,7 @@ public:
       return false;
     }
     pump();
-    if (!needsClear && movePending) {
+    if (flushMoves && !needsClear && movePending && frames.size() < 30) {
       const uint32_t now = millis();
       if (now - lastMoveAt >= moveIntervalMs && send(nullptr, false, true)) {
         lastMoveAt = now;
@@ -108,16 +113,15 @@ public:
     // A busy endpoint is normal. Keep held keys armed until actual disconnect.
     return !needsClear;
   }
-  void setRotation(uint8_t value) { rotation = value; }
-  void setMoveIntervalMs(uint16_t ms) { moveIntervalMs = ms ? ms : 1; }
   void release() {
     for (auto &p : active) if (p.used) { needsClear = true; break; }
     recover();
   }
-  bool tryReleaseContact(uint8_t id) { return event(1, id, 0, 0, true); }
-  bool event(uint8_t action, uint8_t id, uint16_t x, uint16_t y, bool retryUp = false,
-             uint8_t orientation = 0xFF) {
-    if (!recover()) return false;
+  // Only TouchManager may change individual contacts. A busy endpoint is
+  // backpressure, never a reason to clear other fingers.
+  bool event(uint8_t action, uint8_t id, uint16_t x, uint16_t y, uint8_t orientation = 0xFF) {
+    if (needsClear || !tud_mounted()) return false;
+    pump();
     Point *slot = nullptr, *empty = nullptr;
     for (auto &p : active) {
       if (p.used && p.id == id) slot = &p;
@@ -132,31 +136,26 @@ public:
         return true;
       }
       *slot = up;
-      if (retryUp) return false;
-    } else if (slot || (action == 0 && empty)) {
-      if (!slot) slot = empty;
-      *slot = {x, y, id, orientation > 3 ? rotation : orientation, true};
-      if (action == 2) {
-        const uint32_t now = millis();
-        if (now - lastMoveAt >= moveIntervalMs) {
-          if (send(nullptr, false, true)) {
-            lastMoveAt = now;
-            movePending = false;
-            return true;
-          }
-        } else {
-          movePending = true;
-          return true;
-        }
-      } else if (send(nullptr, false, false)) {
-        lastMoveAt = millis();
-        movePending = false;
-        return true;
-      }
-    } else {
       return false;
     }
-    needsClear = true;
-    return false;
+    // Reserve the final queue position for UP or an explicit reset.
+    if (action == 0) {
+      if (slot || !empty || frames.size() >= 30) return false;
+      *empty = {x, y, id, orientation > 3 ? rotation : orientation, true};
+      if (!send()) { empty->used = false; return false; }
+      lastMoveAt = millis();
+      movePending = false;
+      return true;
+    }
+    if (action != 2 || !slot) return false;
+    slot->x = x;
+    slot->y = y;
+    const uint32_t now = millis();
+    if (movePending) ++merged;
+    if (frames.size() < 30 && now - lastMoveAt >= moveIntervalMs && send(nullptr, false, true)) {
+      lastMoveAt = now;
+      movePending = false;
+    } else movePending = true;
+    return true;  // Latest coordinates are retained even while USB is busy.
   }
 };

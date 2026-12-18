@@ -50,6 +50,7 @@ public final class CursorService extends Service {
     private static final UUID CURSOR_SCREEN = UUID.fromString("3a1d0092-a002-4e58-b127-41811ba67308");
     private static final UUID CLIENT_CONFIG = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private static final int LIMIT = 32767;
+    private final CursorSpeed speed = new CursorSpeed();
     private final Handler main = new Handler(Looper.getMainLooper());
     private BluetoothLeScanner scanner;
     private volatile BluetoothGatt gatt;
@@ -84,7 +85,9 @@ public final class CursorService extends Service {
             var bounds = window.getMaximumWindowMetrics().getBounds();
             int w = bounds.width(), h = bounds.height();
             int rotation = rotation();
-            byte[] packet = {1, (byte) rotation, (byte) w, (byte) (w >> 8), (byte) h, (byte) (h >> 8)};
+            int requested = getSharedPreferences(CursorSpeed.PREFS, MODE_PRIVATE)
+                    .getInt(CursorSpeed.KEY, CursorSpeed.DEFAULT);
+            byte[] packet = speed.screenPacket(w, h, rotation, requested);
             if (cursorView != null && cursorView.rotation != rotation) cursorView.setVisibility(View.INVISIBLE);
             try {
                 gatt.writeCharacteristic(cursorScreen, packet, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
@@ -269,6 +272,7 @@ public final class CursorService extends Service {
         if (x > LIMIT || y > LIMIT || (packet[7] != 0 && packet[7] != 1)) return;
         lastCursor = SystemClock.elapsedRealtime();
         receivedCursor = true;
+        speed.setDragging(packet[7] == 1 && packet[6] == 1);
         main.removeCallbacks(timeout);
         if (packet[7] == 0) {
             cursorView.setVisibility(View.INVISIBLE);
@@ -293,6 +297,7 @@ public final class CursorService extends Service {
         main.removeCallbacks(timeout);
         main.removeCallbacks(heartbeat);
         subscribed = receivedCursor = false;
+        speed.setDragging(false);
         cursorScreen = null;
         if (cursorView != null) cursorView.setVisibility(View.INVISIBLE);
         BluetoothGatt link;

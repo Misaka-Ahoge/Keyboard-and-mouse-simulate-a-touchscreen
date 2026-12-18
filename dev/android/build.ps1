@@ -14,22 +14,10 @@ $classes = Join-Path $work 'classes'
 $out = Join-Path $PSScriptRoot 'out'
 New-Item -ItemType Directory -Force -Path $classes, $out | Out-Null
 $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Recurse -File -Filter '*.java' | ForEach-Object FullName)
-$receivers = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '../..') -Directory -Filter '03_*')
-if ($receivers.Count -ne 1) { throw 'Expected exactly one 03 receiver folder.' }
-$pin = & python -B (Join-Path $PSScriptRoot '../receiver_pin.py') $receivers[0].FullName
-if ($LASTEXITCODE -ne 0 -or $pin -cnotmatch '^[0-9a-f]{64}$') { throw 'Could not prepare the receiver identity.' }
-$identity = Join-Path $work 'ReceiverIdentity.java'
-@"
-package local.phonemirror.viewer;
-final class ReceiverIdentity {
-    static final String PUBLIC_KEY_SHA256 = "$pin";
-}
-"@ | Set-Content -LiteralPath $identity -Encoding ASCII
-$sources += $identity
 $manifest = Join-Path $PSScriptRoot 'AndroidManifest.xml'
 $unsigned = Join-Path $work 'unsigned.apk'
 $aligned = Join-Path $work 'aligned.apk'
-$output = Join-Path $out 'computer-view-lite.apk'
+$output = Join-Path $out '键鼠映射配置.apk'
 $keystore = Join-Path $PSScriptRoot '.keys/release.p12'
 if (!(Test-Path -LiteralPath $keystore -PathType Leaf)) { throw 'Restore the original viewer signing key.' }
 Invoke-Checked 'javac' (@('--release', '17', '-encoding', 'UTF-8', '-classpath', $android, '-d', $classes) + $sources)

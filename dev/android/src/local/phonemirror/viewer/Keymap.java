@@ -79,10 +79,40 @@ final class Keymap {
     double sprintExtra = .5;
     double displayDpi = 400.0;
     final ArrayList<Action> actions = new ArrayList<>();
+    record TapGap(int low, int high) {
+        boolean valid() { return low >= 10 && high >= low && high <= 5000; }
+    }
+    static final TapGap DEFAULT_TAP_GAP = new TapGap(10, 10);
+    private final LinkedHashMap<String, TapGap> tapGaps = new LinkedHashMap<>();
+
+    boolean multiplePoints(String key) {
+        int count = 0;
+        for (Action a : actions) if (a.placed && a.key.equals(key) && ++count == 2) return true;
+        return false;
+    }
+    TapGap tapGap(String key) { return tapGaps.getOrDefault(key, DEFAULT_TAP_GAP); }
+    void setTapGap(String key, TapGap gap) {
+        if (!gap.valid()) throw new IllegalArgumentException("无效的同键触点间隔");
+        if (gap.equals(DEFAULT_TAP_GAP)) tapGaps.remove(key);
+        else tapGaps.put(key, gap);
+    }
+    void removeUnusedTapGaps() {
+        tapGaps.keySet().removeIf(key -> actions.stream().noneMatch(a -> a.key.equals(key)));
+    }
     String screenshot;
 
     Keymap(int width, int height) { this.width = width; this.height = height; }
     double actionRadiusPixels(Action action) { return action.radiusMm == 0 ? 0 : action.radiusMm / 25.4 * displayDpi; }
+
+    String touchRemovalBlock(Action action) {
+        if (action.ruleType == 16)
+            return "请先在「动作功能」中将「鼠标控制触点」改为「普通触控」，再移除触点。";
+        int index = actions.indexOf(action);
+        if (action.ruleType == 4 || actions.stream().anyMatch(
+                other -> other.ruleType == 8 && other.steps.contains(index)))
+            return "这个触点正用于连点或宏，请先修改对应的动作功能。";
+        return null;
+    }
 
     int orderNewPlacement(int index) {
         int lastSibling = index;
@@ -107,6 +137,7 @@ final class Keymap {
         clone.cameraStart = cameraStart;
         clone.gainX = gainX; clone.gainY = gainY; clone.displayDpi = displayDpi;
         clone.touchRateHz = touchRateHz;
+        clone.tapGaps.putAll(tapGaps);
         clone.joystickStart = joystickStart; clone.joystickEnd = joystickEnd;
         clone.cameraIdleLow = cameraIdleLow; clone.cameraIdleHigh = cameraIdleHigh;
         clone.joystickIntervalLow = joystickIntervalLow; clone.joystickIntervalHigh = joystickIntervalHigh;
@@ -130,7 +161,7 @@ final class Keymap {
     static Keymap parse(String text) throws JSONException {
         JSONObject root = new JSONObject(text.startsWith("\ufeff") ? text.substring(1) : text);
         int version = integer(root.get("version"));
-        if (version < 1 || version > 5) throw new JSONException("不支持这个配置版本。");
+        if (version < 1 || version > 7) throw new JSONException("不支持这个配置版本。");
         JSONArray size = vector(root.getJSONArray("size"), 2);
         Keymap map = new Keymap(integer(size.get(0)), integer(size.get(1)));
         if (root.has("display_dpi")) map.displayDpi = number(root.get("display_dpi"));
@@ -152,7 +183,7 @@ final class Keymap {
             map.cameraStart = new CameraStart(number(start.get(0)), number(start.get(1)),
                     number(start.get(2)), number(start.get(3)));
         }
-        boolean dual = version == 3 || version == 5;
+        boolean dual = version == 3 || version == 5 || version == 7;
         map.gainX = number(camera.get(dual ? "sensitivity_x" : "sensitivity"));
         map.gainY = dual ? number(camera.get("sensitivity_y")) : map.gainX;
         if (root.has("options")) {
@@ -199,6 +230,18 @@ final class Keymap {
                 if (steps != null) for (int j = 0; j < steps.length(); j++) action.steps.add(integer(steps.get(j)));
             }
             map.actions.add(action);
+        }
+        if (version >= 6) {
+            JSONArray gaps = root.getJSONArray("tap_intervals_ms");
+            var seen = new HashSet<String>();
+            for (int i = 0; i < gaps.length(); ++i) {
+                JSONArray entry = vector(gaps.getJSONArray(i), 3);
+                String k = key(entry.get(0));
+                TapGap gap = new TapGap(integer(entry.get(1)), integer(entry.get(2)));
+                if (!gap.valid() || !seen.add(k) || map.actions.stream().noneMatch(a -> a.key.equals(k)))
+                    throw new JSONException("「" + keyLabel(k) + "」的同键触点间隔无效。");
+                map.setTapGap(k, gap);
+            }
         }
         if (root.opt("screenshot_png") instanceof String encoded) map.screenshot = encoded;
         map.validate(false);
@@ -276,8 +319,10 @@ final class Keymap {
                 throw new JSONException("按键点击范围须为 0（单点）或 0.5–10 毫米。");
             if (action.ruleType >= 4 && repeatedKeys.contains(action.key))
                 throw new JSONException("「" + keyLabel(action.key) + "」绑定了多个动作，不能设置连点、宏或鼠标控制触点。");
+            if ((action.ruleType == 4 || action.ruleType == 16) && !action.placed)
+                throw new JSONException("「" + keyLabel(action.key) + "」的" +
+                        (action.ruleType == 16 ? "鼠标控制触点" : "连点") + "需要先放置触点。");
             if ((action.ruleType < 0 || (action.ruleType > 3 && action.ruleType != 4 && action.ruleType != 8 && action.ruleType != 16)) ||
-                    ((action.ruleType == 4 || action.ruleType == 16) && !action.placed) ||
                     (action.ruleType >= 4 && (!range(action.gapLow, 10, 5000) || !range(action.gapHigh, action.gapLow, 5000))) ||
                     action.ruleType == 8 && (action.steps.isEmpty() || action.steps.size() > 12))
                 throw new JSONException("连点、宏或鼠标控制触点参数无效。");
@@ -305,7 +350,7 @@ final class Keymap {
                 array(cameraStart.left(), cameraStart.top(), cameraStart.right(), cameraStart.bottom()));
         boolean dual = gainX != gainY;
         boolean extraOptions = touchRateHz != 1000 || joystickEnd != 0;
-        int version = extraOptions ? (dual ? 5 : 4) : (dual ? 3 : 2);
+        int version = (!tapGaps.isEmpty() ? 6 : extraOptions ? 4 : 2) + (dual ? 1 : 0);
         if (dual) camera.put("sensitivity_x", gainX).put("sensitivity_y", gainY);
         else camera.put("sensitivity", gainX);
         JSONObject options = new JSONObject().put("joystick_start", joystickStart).put("joystick_end", joystickEnd)
@@ -325,6 +370,11 @@ final class Keymap {
                         .put("sprint_key", sprintKey).put("sprint_extra", sprintExtra))
                 .put("options", options)
                 .put("camera", camera).put("actions", items);
+        if (!tapGaps.isEmpty()) {
+            JSONArray gaps = new JSONArray();
+            tapGaps.forEach((key, gap) -> gaps.put(array(key, gap.low(), gap.high())));
+            root.put("tap_intervals_ms", gaps);
+        }
         if (screenshot != null) root.put("screenshot_png", screenshot);
         return root;
     }
@@ -345,12 +395,15 @@ final class Keymap {
     byte[] wire() throws JSONException {
         validate(true);
         boolean dual = gainX != gainY;
-        boolean hasExtraOptions = touchRateHz != 1000 || joystickEnd != 0;
+        var gaps = new LinkedHashMap<>(tapGaps);
+        gaps.keySet().removeIf(key -> !multiplePoints(key));
+        boolean hasExtraOptions = !gaps.isEmpty() || touchRateHz != 1000 || joystickEnd != 0;
         CameraStart start = cameraStart;
-        int wireVersion = (hasExtraOptions ? 17 : 15) + (dual ? 1 : 0);
+        int wireVersion = (!gaps.isEmpty() ? 19 : hasExtraOptions ? 17 : 15) + (dual ? 1 : 0);
         int rangeBytes = start == null ? 0 : 8;
         int header = (dual ? 29 : 27) + 3 + rangeBytes;
         int length = header + 7 * actions.size() + 24 + (hasExtraOptions ? 2 : 0);
+        if (!gaps.isEmpty()) length += 1 + 5 * gaps.size();
         int ruleCount = 0;
         for (Action action : actions) {
             if (action.ruleType == 0) continue;
@@ -402,6 +455,11 @@ final class Keymap {
                         .put((byte) (a.ruleType == 8 ? a.steps.size() : 0));
                 if (a.ruleType == 8) for (int step : a.steps) b.put((byte) step);
             }
+        }
+        if (!gaps.isEmpty()) {
+            b.put((byte) gaps.size());
+            gaps.forEach((key, gap) -> b.put(KEYS.get(key).byteValue())
+                    .putShort((short) gap.low()).putShort((short) gap.high()));
         }
         return b.array();
     }
