@@ -101,7 +101,9 @@ public:
       if ((shared(type) || type == OwnerType::Remote) && !byId(r.id) &&
           (shared(r.owner.type) || type == OwnerType::Remote)) return false;
     }
-    if (!output.event(0, id, x, y, rotation)) { ++downRetries; return false; }
+    // Preserve room for joystick and camera even while shared IDs cool.
+    const uint8_t reserved = shared(type) ? (!byId(1) + !byId(2)) : 0;
+    if (!output.event(0, id, x, y, rotation, reserved)) { ++downRetries; return false; }
     *empty = {o, id, false};
     const uint32_t elapsed = millis() - queue[pos].since;
     if (elapsed > maxWait) maxWait = elapsed;

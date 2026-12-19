@@ -10,12 +10,14 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
 }
 
 $work = Join-Path $PSScriptRoot '.build'
-$classes = Join-Path $work 'classes'
+$classes = Join-Path $work ('classes-' + [guid]::NewGuid().ToString('N'))
 $out = Join-Path $PSScriptRoot 'out'
 New-Item -ItemType Directory -Force -Path $classes, $out | Out-Null
 $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Recurse -File -Filter '*.java' | ForEach-Object FullName)
+$sources += (Join-Path $PSScriptRoot '../shared/UsbPreset.java')
 Invoke-Checked 'javac' (@('--release', '17', '-encoding', 'UTF-8', '-classpath', $android, '-d', $classes) + $sources)
 Invoke-Checked 'jar' @('--create', '--file', (Join-Path $work 'classes.jar'), '-C', $classes, '.')
+Remove-Item -LiteralPath $classes -Recurse -Force
 Invoke-Checked 'java' @('-cp', (Join-Path $tools 'lib/d8.jar'), 'com.android.tools.r8.D8', '--min-api', '34', '--lib', $android, '--output', $work, (Join-Path $work 'classes.jar'))
 $aapt = Join-Path $tools 'aapt2.exe'
 $compiledResources = Join-Path $work 'compiled-resources.zip'

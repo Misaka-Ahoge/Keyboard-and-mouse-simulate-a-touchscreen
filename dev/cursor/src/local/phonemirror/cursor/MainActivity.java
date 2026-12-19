@@ -1,17 +1,21 @@
 package local.phonemirror.cursor;
 
-import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.Manifest;
 import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.hardware.usb.UsbManager;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.widget.Button;
@@ -24,11 +28,20 @@ import android.widget.Toast;
 public final class MainActivity extends Activity {
     private static final String PROJECT_URL = "https://github.com/Misaka-Ahoge/Keyboard-and-mouse-simulate-a-touchscreen";
     private static final String QQ_GROUP = "1135794721";
-    private static final int PERMISSIONS = 20, NOTIFICATIONS = 21;
+    private static final String USB_PERMISSION = "local.phonemirror.cursor.USB_PERMISSION";
+    private static final int NOTIFICATIONS = 21;
     private static final String ASKED = "askedNotifications";
     private Button notificationSettings;
     private TextView status;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private boolean waitingForUsb;
+    private final BroadcastReceiver usbPermission = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (!waitingForUsb) return;
+            waitingForUsb = false;
+            checkUsb(false);
+        }
+    };
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             updateStatus();
@@ -51,7 +64,7 @@ public final class MainActivity extends Activity {
         title.setTextSize(28);
         page.addView(title);
         TextView help = new TextView(this);
-        help.setText("启动服务后按 End 显示光标，再按一次恢复普通映射。启停键可在映射编辑器中修改。鼠标左键可点击和拖动。\n\n请允许悬浮窗和附近设备权限。允许通知后，还能从通知栏停止服务。");
+        help.setText("连接板 2 后启动服务，按 End 显示光标，再按一次恢复普通映射。启停键可在映射编辑器中修改。鼠标左键可点击和拖动。\n\n请允许悬浮窗和 USB 访问权限。光标数据通过 USB 传输，蓝牙仅用于配置。允许通知后，还能从通知栏停止服务。");
         help.setPadding(0, pad / 2, 0, pad);
         page.addView(help);
         addSpeedControl(page, pad);
@@ -71,7 +84,12 @@ public final class MainActivity extends Activity {
         Button stop = new Button(this);
         stop.setText("停止光标服务");
         stop.setAllCaps(false);
-        stop.setOnClickListener(v -> stopService(new Intent(this, CursorService.class)));
+        stop.setOnClickListener(v -> {
+            waitingForUsb = false;
+            getSharedPreferences(CursorSpeed.PREFS, MODE_PRIVATE).edit().putBoolean(CursorService.ENABLED, false).apply();
+            stopService(new Intent(this, CursorService.class));
+            CursorService.status = "光标服务已停止。";
+        });
         page.addView(stop);
 
         notificationSettings = new Button(this);
@@ -91,6 +109,9 @@ public final class MainActivity extends Activity {
         about.setOnClickListener(view -> showProjectInfo());
         page.addView(about);
         updateStatus();
+        IntentFilter filter = new IntentFilter(USB_PERMISSION);
+        registerReceiver(usbPermission, filter, Context.RECEIVER_NOT_EXPORTED);
+        waitingForUsb = state != null && state.getBoolean("waitingForUsb");
     }
 
     private void addSpeedControl(LinearLayout page, int pad) {
@@ -161,14 +182,8 @@ public final class MainActivity extends Activity {
 
     private void startCursor() {
         if (!Settings.canDrawOverlays(this)) {
-            status.setText("请先允许悬浮窗权限。");
+            CursorService.status = "请先允许悬浮窗权限。";
             openOverlaySettings();
-            return;
-        }
-        if (Build.VERSION.SDK_INT >= 31 &&
-                (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED ||
-                 checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)) {
-            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT}, PERMISSIONS);
             return;
         }
         var prefs = getSharedPreferences(CursorSpeed.PREFS, MODE_PRIVATE);
@@ -179,8 +194,34 @@ public final class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATIONS);
             return;
         }
-        Intent service = new Intent(this, CursorService.class);
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(service); else startService(service);
+        checkUsb(true);
+    }
+
+    private void checkUsb(boolean ask) {
+        UsbManager manager = getSystemService(UsbManager.class);
+        try {
+            CursorDevice board = CursorDevice.find(manager);
+            if (board == null) {
+                CursorService.status = "未检测到板 2 的 USB 光标接口，请检查数据线和板 2 固件版本。";
+            } else if (manager.hasPermission(board.device())) {
+                getSharedPreferences(CursorSpeed.PREFS, MODE_PRIVATE).edit().putBoolean(CursorService.ENABLED, true).apply();
+                startForegroundService(new Intent(this, CursorService.class));
+            } else if (ask) {
+                waitingForUsb = true;
+                board.request(this, USB_PERMISSION);
+                CursorService.status = "请在系统弹窗中允许 USB Touchscreen 访问。";
+            } else {
+                CursorService.status = "USB 未授权，请再次点启动并允许访问板 2。";
+            }
+        } catch (IllegalStateException | IllegalArgumentException | SecurityException error) {
+            waitingForUsb = false;
+            CursorService.status = "启动失败，请检查 USB 连接并在本页重新启动。";
+        }
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean("waitingForUsb", waitingForUsb);
     }
 
     private void updateStatus() {
@@ -213,12 +254,11 @@ public final class MainActivity extends Activity {
             if (results.length > 0 && results[0] != PackageManager.PERMISSION_GRANTED)
                 Toast.makeText(this, "未开启通知，仍可在本页停止光标服务。", Toast.LENGTH_LONG).show();
             startCursor();
-            return;
         }
-        if (request != PERMISSIONS) return;
-        if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
-                checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED)
-            startCursor();
-        else CursorService.status = "请允许附近设备权限，再启动光标服务。";
+    }
+
+    @Override protected void onDestroy() {
+        unregisterReceiver(usbPermission);
+        super.onDestroy();
     }
 }

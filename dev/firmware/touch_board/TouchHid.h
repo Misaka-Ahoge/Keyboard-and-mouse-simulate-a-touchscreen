@@ -30,7 +30,15 @@ class TouchHid : public USBHIDDevice {
   };
 #undef PM_FINGER
   USBHID &hid;
-  struct Point { uint16_t x, y; uint8_t id, rotation; bool used; } active[TouchFrame::MaxContacts] = {};
+  // Owner IDs stay internal. A finger keeps its physical HID ID (array
+  // index) until UP, even if other fingers are added or removed.
+  struct Point { uint16_t x, y; uint8_t logicalId, rotation; bool used; } active[TouchFrame::MaxContacts] = {};
+  static_assert(TouchFrame::MaxContacts <= 16);
+  static constexpr uint32_t ReuseMs = 30;
+  uint16_t queuedUp = 0, inFlightUp = 0, cooling = 0;
+  uint32_t releasedAt[TouchFrame::MaxContacts] = {};
+  uint32_t reuseWaits = 0;
+  uint8_t nextId = 0;
   bool needsClear = false;
   TouchFrames frames;
   uint32_t sent = 0, full = 0, merged = 0;
@@ -39,12 +47,41 @@ class TouchHid : public USBHIDDevice {
   uint32_t lastMoveAt = 0;
   bool movePending = false;
   void pump() {
-    if (frames.size() && hid.ready() && tud_hid_n_report(0, Report, frames.front(), TouchFrame::ReportBytes)) {
-      frames.advance();
+    if ((!frames.size() && !inFlightUp) || !hid.ready()) return;
+    // Endpoint ready again after the LAST packet of a frame. Time in the
+    // software queue or waiting on USB must not consume the reuse delay.
+    if (inFlightUp) {
+      const uint32_t now = millis();
+      for (uint8_t i = 0; i < TouchFrame::MaxContacts; ++i)
+        if (inFlightUp & (1u << i)) releasedAt[i] = now;
+      cooling |= inFlightUp;
+      queuedUp &= ~inFlightUp;
+      inFlightUp = 0;
+    }
+    if (frames.size() && tud_hid_n_report(0, Report, frames.front(), TouchFrame::ReportBytes)) {
+      inFlightUp = frames.advance();
       ++sent;
     }
   }
-  void point(uint8_t *out, const Point &p, bool down) {
+  int freeId(uint8_t reserved) {
+    const uint32_t now = millis();
+    int first = -1;
+    uint8_t available = 0;
+    for (uint8_t n = 0; n < TouchFrame::MaxContacts; ++n) {
+      const uint8_t i = (nextId + n) % TouchFrame::MaxContacts;
+      const uint16_t bit = 1u << i;
+      if (active[i].used || (queuedUp & bit)) continue;
+      if (cooling & bit) {
+        if (now - releasedAt[i] < ReuseMs) continue;
+        cooling &= ~bit;
+      }
+      if (first < 0) first = i;
+      if (++available > reserved) return first;
+    }
+    ++reuseWaits;
+    return -1;
+  }
+  void point(uint8_t *out, const Point &p, uint8_t id, bool down) {
     uint16_t x = p.x, y = p.y;
     // Inverse of Android's natural-to-display rotation; calibrate with --rotation.
     switch (p.rotation) {
@@ -52,7 +89,7 @@ class TouchHid : public USBHIDDevice {
       case 2: x = Limit - p.x; y = Limit - p.y; break;
       case 3: x = p.y; y = Limit - p.x; break;
     }
-    out[0] = down; out[1] = p.id;
+    out[0] = down; out[1] = id;
     pm::put16(out + 2, x); pm::put16(out + 4, y);
     out[6] = down ? VirtualPressure : 0;
     out[7] = out[8] = down ? VirtualContactSize : 0;
@@ -60,19 +97,25 @@ class TouchHid : public USBHIDDevice {
   bool send(const Point *up = nullptr, bool clear = false, bool move = false) {
     pump();
     TouchFrame frame;
-    for (auto &p : active) {
-      if (p.used) point(frame.addContact(), p, !clear);
+    for (uint8_t i = 0; i < TouchFrame::MaxContacts; ++i) {
+      const auto &p = active[i];
+      if (!p.used) continue;
+      const bool lifting = clear || &p == up;
+      point(frame.addContact(), p, i, !lifting);
+      if (lifting) frame.released |= 1u << i;
     }
-    if (up) point(frame.addContact(), *up, false);
     frame.finish(uint16_t(esp_timer_get_time() / 100));
     // Preserve down/up boundaries. Consecutive movement snapshots can share
     // the newest queued frame while the USB endpoint is occupied.
     if (!frames.push(frame, move)) { ++full; return false; }
+    queuedUp |= frame.released;
     pump();
     return true;
   }
 public:
   void printStatus() {
+    Serial.printf("PM2 REUSE delay_ms=%u wait_retries=%lu pending_up=%03X\n",
+                  unsigned(ReuseMs), (unsigned long)reuseWaits, unsigned(queuedUp));
     Serial.printf("PM2 TOUCH mounted=%u queued=%u sent=%lu full=%lu report_bytes=%u max_contacts=%u move_merge=%lu\n",
                   unsigned(tud_mounted()), unsigned(frames.size()), static_cast<unsigned long>(sent),
                   static_cast<unsigned long>(full), TouchFrame::ReportBytes, TouchFrame::MaxContacts,
@@ -92,6 +135,8 @@ private:
   bool recover(bool flushMoves = true) {
     if (!tud_mounted()) {
       frames.reset();
+      queuedUp = inFlightUp = cooling = 0;
+      nextId = 0;
       for (auto &p : active) p.used = false;
       needsClear = false;
       movePending = false;
@@ -119,30 +164,32 @@ private:
   }
   // Only TouchManager may change individual contacts. A busy endpoint is
   // backpressure, never a reason to clear other fingers.
-  bool event(uint8_t action, uint8_t id, uint16_t x, uint16_t y, uint8_t orientation = 0xFF) {
+  bool event(uint8_t action, uint8_t id, uint16_t x, uint16_t y, uint8_t orientation = 0xFF,
+             uint8_t reserved = 0) {
     if (needsClear || !tud_mounted()) return false;
     pump();
-    Point *slot = nullptr, *empty = nullptr;
+    Point *slot = nullptr;
     for (auto &p : active) {
-      if (p.used && p.id == id) slot = &p;
-      if (!p.used && !empty) empty = &p;
+      if (p.used && p.logicalId == id) slot = &p;
     }
     if (action == 1) {
       if (!slot) return true;
-      Point up = *slot;
-      slot->used = false;
-      if (send(&up)) {
+      if (send(slot)) {
+        slot->used = false;
         movePending = false;
         return true;
       }
-      *slot = up;
       return false;
     }
     // Reserve the final queue position for UP or an explicit reset.
     if (action == 0) {
-      if (slot || !empty || frames.size() >= 30) return false;
+      if (slot || frames.size() >= 30) return false;
+      const int physical = freeId(reserved);
+      if (physical < 0) return false;
+      auto *empty = &active[physical];
       *empty = {x, y, id, orientation > 3 ? rotation : orientation, true};
       if (!send()) { empty->used = false; return false; }
+      nextId = (physical + 1) % TouchFrame::MaxContacts;
       lastMoveAt = millis();
       movePending = false;
       return true;

@@ -1,5 +1,8 @@
 package local.phonemirror.viewer;
 
+import android.hardware.usb.UsbManager;
+import local.phonemirror.shared.UsbPreset;
+
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -48,7 +51,7 @@ public final class LayoutActivity extends Activity {
     private boolean placingAction;
     private boolean movingJoystick;
     private boolean working, writing, destroyed;
-    private Button boardButton;
+    private Button boardButton, usbButton;
     private final Button[] sections = new Button[3];
     private BoardWriter writer;
     private byte[] pending;
@@ -143,6 +146,7 @@ public final class LayoutActivity extends Activity {
         sections[2] = compact(switches, "动作", () -> tool(2));
         tools = column(); panel.addView(tools);
         boardButton = button(panel, "写入第 2 块板", this::startWrite);
+        usbButton = button(panel, "板 2 USB 编号（VID / PID）", this::chooseUsbPreset);
         boardStatus = text("", 14, MUTED);
         boardStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         panel.addView(boardStatus);
@@ -189,7 +193,7 @@ public final class LayoutActivity extends Activity {
     private void refresh() {
         dismissTouchRateHelp();
         tools.removeAllViews();
-        boardButton.setEnabled(map != null);
+        boardButton.setEnabled(writing || map != null);
         for (int i = 0; i < sections.length; i++) styleButton(sections[i], tab == i, false);
         if (map == null) return;
         if (selected >= map.actions.size()) selected = -1;
@@ -776,6 +780,8 @@ public final class LayoutActivity extends Activity {
         working = false; setEditingEnabled(true); result.run();
     }
     private void setEditingEnabled(boolean enabled) {
+        usbButton.setEnabled(enabled);
+        boardButton.setEnabled(writing || (enabled && map != null));
         canvas.setEnabled(enabled);
         for (Button section : sections) section.setEnabled(enabled);
         for (int i = 0; i < tools.getChildCount(); i++) setTreeEnabled(tools.getChildAt(i), enabled);
@@ -793,6 +799,30 @@ public final class LayoutActivity extends Activity {
             try { files.save(DRAFT, snapshot); }
             catch (Exception error) { runOnUiThread(() -> { if (!destroyed) feedback("无法保存草稿，请检查存储空间。"); }); }
         });
+    }
+    private void chooseUsbPreset() {
+        if (working || writing) return;
+        UsbPreset[] presets = UsbPreset.values();
+        String[] labels = new String[presets.length];
+        for (int i = 0; i < presets.length; ++i) labels[i] = presets[i].label;
+        UsbManager usb = getSystemService(UsbManager.class);
+        if (usb != null) {
+            for (var device : usb.getDeviceList().values()) {
+                UsbPreset current = UsbPreset.find(device.getVendorId(), device.getProductId());
+                if (current != null && "USB Touchscreen".equals(device.getProductName()))
+                    labels[current.ordinal()] += "  · 已连接";
+            }
+        }
+        new AlertDialog.Builder(this).setTitle("选择板 2 的 USB 编号")
+                .setItems(labels, (dialog, index) -> {
+                    UsbPreset preset = presets[index];
+                    new AlertDialog.Builder(this).setTitle("写入 " + preset.ids + "？")
+                            .setMessage("只修改板 2 的 USB 编号，保留现有映射。需使用板 2 固件 1.5.0 或更高版本。\n\n"
+                                    + "长按 BOOT 两秒，点「开始查找」，按提示短按 BOOT 保存。重启板 2 后生效。\n\n"
+                                    + "第三方编号仅供兼容性测试。若触控异常，可从这里改回 ESP32-S3。")
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("开始查找", (d, w) -> requestWrite(preset.command())).show();
+                }).setNegativeButton("取消", null).show();
     }
     private void startWrite() {
         if (writing) { writer.close(); writing = false; setEditingEnabled(true); boardButton.setText("写入第 2 块板"); boardStatus.setText("已停止等待。若已短按 BOOT，请以板上的实际配置为准。"); return; }
@@ -818,13 +848,15 @@ public final class LayoutActivity extends Activity {
         }
         new AlertDialog.Builder(this).setTitle("写入单机配置？")
                 .setMessage("这将替换第 2 块板上现有的单机布局。长按已上电板子的 BOOT 两秒，开始连接；收到提示后再短按 BOOT 保存。")
-                .setNegativeButton("取消", null).setPositiveButton("开始查找", (d, w) -> {
-                    pending = payload;
-                    if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED ||
-                        checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                        requestPermissions(new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT}, BLUETOOTH);
-                    } else connectBoard();
-                }).show();
+                .setNegativeButton("取消", null).setPositiveButton("开始查找", (d, w) -> requestWrite(payload)).show();
+    }
+    private void requestWrite(byte[] payload) {
+        if (working || writing) return;
+        pending = payload;
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT}, BLUETOOTH);
+        } else connectBoard();
     }
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);

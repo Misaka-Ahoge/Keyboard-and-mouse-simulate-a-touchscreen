@@ -23,9 +23,11 @@ javac --release 17 -encoding UTF-8 -cp android\sdk\platforms\android-36\android.
 if not "!errorlevel!"=="0" exit /b 1
 java -ea -cp ".build\tests;android\sdk\platforms\android-36\android.jar" local.phonemirror.viewer.WireCheck .build\tests
 if not "!errorlevel!"=="0" exit /b 1
-.build\tests\owners.exe
+javac --release 17 -encoding UTF-8 -d .build\tests shared\UsbPreset.java cursor\src\local\phonemirror\cursor\CursorSpeed.java cursor\src\local\phonemirror\cursor\CursorWire.java tests\CursorSpeedCheck.java
 if not "!errorlevel!"=="0" exit /b 1
-javac --release 17 -encoding UTF-8 -d .build\tests cursor\src\local\phonemirror\cursor\CursorSpeed.java tests\CursorSpeedCheck.java
+java -ea -cp .build\tests local.phonemirror.cursor.CursorSpeedCheck write
+if not "!errorlevel!"=="0" exit /b 1
+.build\tests\owners.exe
 if not "!errorlevel!"=="0" exit /b 1
 java -ea -cp .build\tests local.phonemirror.cursor.CursorSpeedCheck
 if not "!errorlevel!"=="0" exit /b 1

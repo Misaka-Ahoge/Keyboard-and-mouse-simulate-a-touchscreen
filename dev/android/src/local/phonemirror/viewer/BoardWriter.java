@@ -10,6 +10,7 @@ import android.os.ParcelUuid;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import local.phonemirror.shared.UsbPreset;
 
 @SuppressLint("MissingPermission") // The activity requests scan/connect before starting the writer.
 final class BoardWriter implements AutoCloseable {
@@ -22,6 +23,7 @@ final class BoardWriter implements AutoCloseable {
     private BluetoothGatt gatt;
     private BluetoothGattCharacteristic data, status;
     private byte[] bytes;
+    private UsbPreset preset;
     private int offset;
     private boolean sent, active;
     private final Runnable timeout = () -> finish("写入未完成。请重新长按第 2 块板的 BOOT 后再试。");
@@ -36,7 +38,8 @@ final class BoardWriter implements AutoCloseable {
         if (adapter == null || !adapter.isEnabled()) { finish("请先开启蓝牙，再重试。"); return; }
         scanner = adapter.getBluetoothLeScanner();
         if (scanner == null) { finish("无法启动蓝牙扫描，请检查蓝牙设置。"); return; }
-        bytes = payload; offset = 0; sent = false; active = true;
+        bytes = payload; preset = UsbPreset.fromCommand(payload);
+        offset = 0; sent = false; active = true;
         try {
             scanner.startScan(List.of(new ScanFilter.Builder().setServiceUuid(new ParcelUuid(SERVICE)).build()),
                     new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scan);
@@ -105,13 +108,16 @@ final class BoardWriter implements AutoCloseable {
                     case 2 -> {
                         if (!sent) {
                             sent = true;
-                            feedback.accept("配置已传到板子。请短按一下第 2 块板的 BOOT 确认保存。", true);
+                            feedback.accept(preset == null ? "配置已传到板子。请短按一下第 2 块板的 BOOT 确认保存。"
+                                    : "请短按板 2 的 BOOT 确认保存 USB 编号 " + preset.ids + "。", true);
                         }
                         main.postDelayed(BoardWriter.this::read, 450);
                     }
                     case 6 -> main.postDelayed(BoardWriter.this::read, 450);
-                    case 3 -> finish("第 2 块板已确认保存，单机配置已生效。");
-                    case 4 -> finish("板子没有保存配置。请检查固件和闪存，再重试。");
+                    case 3 -> finish(preset == null ? "第 2 块板已确认保存，单机配置已生效。"
+                            : "已保存 " + preset.ids + "。请按板 2 的 EN / RESET 重启生效，再允许 USB 访问。");
+                    case 4 -> finish(preset == null ? "板子没有保存配置。请检查固件和闪存，再重试。"
+                            : "USB 编号未保存。请确认板 2 固件已升级到 1.5.0 或更高版本。");
                     default -> finish("板子没有接收完整配置，请重新长按 BOOT 后再试。");
                 }
             });

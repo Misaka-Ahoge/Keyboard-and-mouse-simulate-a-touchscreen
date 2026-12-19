@@ -5,11 +5,23 @@ void drain() {
   for (int i = 0; i < 100; ++i) { ++tick; assert(serviceContacts()); }
 }
 
+void hostScreen(uint8_t state, uint32_t session, uint16_t generation, uint16_t w, uint16_t h, uint8_t rotation) {
+  uint8_t packet[16] = {'P','M',2,state};
+  memcpy(packet + 4, &session, 4);
+  packet[8] = rotation;
+  pm::put16(packet + 9, w);
+  pm::put16(packet + 11, h);
+  pm::put16(packet + 13, generation);
+  for (int i = 0; i < 15; ++i) packet[15] ^= packet[i];
+  cursorPort.rx.assign(packet, packet + 16);
+}
+
 void clean() {
   mounted = ready = true;
   releaseLocal();
   drain();
   reports.clear();
+  reportTimes.clear();
   paused = false;
   mode = pm::Local;
   hasProfile = keyArmed = mouseArmed = true;
@@ -39,6 +51,8 @@ void isolation() {
   assert(!contacts.finish(other));
   assert(contacts.finish(first));
   assert(contacts.press(next, OwnerType::Macro, 3, 4, 20, 20));
+  assert(reports[1][0] == 0 && reports[1][1] == reports[0][1]);
+  assert(reports[2][0] && reports[2][1] != reports[0][1]);
   assert(!contacts.finish(old) && !contacts.move(old, 30, 30));
   assert(contacts.finish(next));
   assert(contacts.press(first, OwnerType::Button, 0, 4, 11, 11));
@@ -67,10 +81,20 @@ void fullMapping() {
   mouseButtons &= ~8; // waiting binding 9 cancelled
   keys[1] = 0;
   updateButtons();
+  assert(!actionDown[8] && !actionOwners[9] && !actionDown[10]);
+  assert(contacts.poll());
+  tick += 29;
+  updateButtons();
+  assert(!actionDown[8]);
+  ++tick;
+  updateButtons();
   assert(actionDown[8] && !actionOwners[9] && !actionDown[10]);
   moveDragTouches(10,10);
   assert(dragPoint[8].x > 100);
   keys[2] = 0;
+  updateButtons();
+  assert(!actionDown[10]);
+  drain();
   updateButtons();
   assert(actionDown[10]);
   setPaused(true);
@@ -80,32 +104,146 @@ void fullMapping() {
 
 void congestion() {
   clean();
-  TouchOwner held, second, pulse, pendingOwner;
-  assert(contacts.press(held, OwnerType::Button, 0, 4, 11, 11));
-  assert(contacts.press(second, OwnerType::Button, 1, 5, 17, 17));
+  TouchOwner held[10], pendingOwner;
   ready = false;
-  for (int i=0;i<15;i++) {
-    assert(contacts.press(pulse, OwnerType::Tap, 2, 65, 13, 13));
-    assert(contacts.finish(pulse));
+  // 19 frames followed by 6 MOVE/UP pairs fill the 31-frame queue.
+  for (int i=0;i<10;i++) {
+    ++tick;
+    if (i) assert(contacts.move(held[0], 10+i, 11));
+    assert(contacts.press(held[i], OwnerType::Remote, i, i, 10+i, 11));
   }
-  assert(!contacts.press(pendingOwner, OwnerType::Button, 3, 7, 21, 21));
+  for (int i=9;i>=4;i--) {
+    ++tick;
+    assert(contacts.move(held[0], 30+i, 11));
+    assert(contacts.finish(held[i]));
+  }
+  assert(reports.empty());
+  for (int i=3;i>0;--i) assert(contacts.finish(held[i]));
+  auto stale = held[0];
   ++tick;
-  assert(contacts.move(held,31,31));
-  assert(contacts.move(held,32,32));
-  assert(contacts.finish(second)); // last free queue slot
-  auto stale = held;
-  assert(contacts.finish(held));   // retry after drain
+  assert(contacts.move(held[0],31,31));
+  assert(contacts.move(held[0],32,32));
+  assert(contacts.finish(held[0]));
   assert(!contacts.move(stale,33,33));
+  assert(!contacts.press(pendingOwner, OwnerType::Remote, 10, 10, 21, 21));
   drain();
-  assert(reports.size() == 34);
-  for (size_t i=0;i<33;i++) assert(reports[i][0] && reports[i][1]==4);
-  assert(reports[32][2]==32 && reports[32][9]==0 && reports[32][10]==5);
-  assert(reports[33][0]==0 && reports[33][1]==4 && reports[33][2]==32);
-  assert(contacts.press(pendingOwner, OwnerType::Button, 3, 7, 21, 21));
+  unsigned frames = 0, released = 0;
+  for (size_t i=0;i<reports.size();) {
+    const int n = reports[i][47];
+    assert(n && n<=10);
+    ++frames;
+    for (int j=0;j<n;++j) {
+      const auto *p = reports.at(i+j/5).data()+(j%5)*9;
+      if (p[0]) continue;
+      assert(!(released & (1u << p[1])));
+      released |= 1u << p[1];
+      if (p[1] == reports.front()[1]) assert(p[2]==32 && p[4]==32);
+    }
+    i += n>5 ? 2 : 1;
+  }
+  assert(frames == 35 && released == 0x3ff);
+  assert(contacts.press(pendingOwner, OwnerType::Remote, 10, 10, 21, 21));
   mounted = false;
   assert(!serviceContacts());
   mounted = true;
   assert(!contacts.move(pendingOwner, 12, 12));
+}
+
+void reuseTiming() {
+  clean();
+  TouchOwner fingers[10], wait;
+  for (int i=0;i<10;++i) assert(contacts.press(fingers[i],OwnerType::Remote,i,i,10+i,11));
+  drain();
+  ready = false;
+  contacts.reset();
+  auto retry = [&]() { return contacts.press(wait,OwnerType::Remote,11,11,40,40); };
+  const auto before = reports.size();
+  tick += 100;
+  assert(!retry() && reports.size()==before);
+  ready = true;
+  assert(!retry() && reports.size()==before+1 && reports.back()[47]==10);
+  ready = false;
+  tick += 100;
+  assert(!retry());
+  ready = true;
+  assert(!retry() && reports.size()==before+2 && !reports.back()[47]);
+  for (int i=0;i<10;++i) {
+    const auto *p = reports[before+i/5].data()+9*(i%5);
+    assert(!p[0] && p[1]==i);
+  }
+  ready = false;
+  tick = 0xfffffff0u;
+  assert(!retry());
+  ready = true;
+  assert(contacts.poll());
+  tick += 29;
+  assert(!retry());
+  ++tick;
+  assert(retry());
+  assert(contacts.finish(wait));
+  puts("PASS all-up, blocked USB, split frame completion, 29/30 ms and timer wrap");
+}
+
+void cancelDuringCooldown() {
+  clean();
+  TouchOwner busy[8], joy, view;
+  for (int i=0;i<8;++i) assert(contacts.press(busy[i],OwnerType::Button,i+1,i+5,20,30));
+  assert(contacts.finish(busy[0]));
+  assert(contacts.poll());
+  profile.count = 1;
+  profile.actions[0] = {4,500,100,0,false};
+  keys[1] = 4;
+  updateButtons();
+  assert(actionOwners[0] && !actionDown[0]);
+  assert(contacts.press(joy,OwnerType::Joystick,0,1,10,10));
+  assert(contacts.press(view,OwnerType::Camera,0,2,20,20));
+  keys[1] = 0;
+  updateButtons();
+  assert(!actionOwners[0]);
+  drain();
+  const auto before = reports.size();
+  updateButtons();
+  assert(!actionDown[0] && reports.size()==before);
+  keys[1] = 4;
+  updateButtons();
+  assert(actionDown[0]);
+  puts("PASS cooling shared slot preserves reservations and cancels released key");
+}
+
+void fastRepress() {
+  clean();
+  profile.count = 2;
+  for (int i=0;i<2;++i) {
+    profile.actions[i] = {4, uint16_t(500+i*100), 100, 0, false};
+    profile.actions[i].repeatedTouch = true;
+    profile.actions[i].tapGap = {10,10};
+  }
+  keys[1] = 4;
+  updateButtons();
+  updateDuplicateTaps();
+  assert(tapDown);
+  ++tick;
+  updateDuplicateTaps();
+  assert(!tapDown);
+  tick += 10;
+  updateDuplicateTaps();
+  assert(tapDown && reports.size()==3 && reports[0][1]!=reports[2][1]);
+  assert(reportTimes[2]-reportTimes[1]==10);
+  clean();
+  profile.cameraStartLow = profile.cameraStartHigh = {32000,1000};
+  lastCameraMotion = tick;
+  pending = {1200,0};
+  updateCamera();
+  ++tick;
+  updateCamera();
+  assert(camera && viewPoint.x==32767);
+  updateCamera();
+  assert(!camera && !reports.back()[0]);
+  const auto upId = reports.back()[1];
+  updateCamera();
+  assert(camera && reports.back()[0] && reports.back()[1]!=upId);
+  assert(pm::u16(reports.back().data()+2)==32000);
+  puts("PASS 10 ms taps and camera edge restart with distinct contact IDs");
 }
 
 void automationAndTimeout() {
@@ -126,6 +264,7 @@ void automationAndTimeout() {
   tick += 14;
   updateAutomation();
   assert(!automation[1].running);
+  drain();
   TouchOwner busy[8];
   for (int i=0;i<8;i++) assert(contacts.press(busy[i],OwnerType::Button,i,4+i,1,1));
   keys[1] = keys[2] = 0;
@@ -141,6 +280,7 @@ void automationAndTimeout() {
   updateDuplicateTaps();
   assert(!tapOwner && !tapCount && !automation[0].running);
   assert(contacts.finish(busy[1]));
+  drain();
   profile.rules[1].type = mapping::Repeat;
   keys[2] = 5;
   updateButtons();
@@ -163,27 +303,39 @@ void remoteAndCursor() {
   remoteEvent(1,11,0,0);
   remoteEvent(1,0,0,0);
   loop();
+  assert(!remoteContacts[10].down && !remoteContacts[11].owner);
+  drain();
+  loop();
   assert(remoteContacts[10].down && !remoteContacts[11].owner);
   drain();
-  assert(reports[reports.size()-2][1]==10 && reports[reports.size()-2][2]==200);
+  const auto *point = reports[reports.size()-2+reports[0][1]/5].data()+(reports[0][1]%5)*9;
+  assert(point[0] && point[1]==reports[0][1] && pm::u16(point+2)==200 && pm::u16(point+4)==300);
   setMode(pm::Local);
+  drain();
   setPaused(true);
-  configBluetooth.screen = {1920,1080,0};
+  hostScreen(0, 0x12345678, 0, 1920, 1080, 0);
+  updateCursor();
+  hostScreen(1, 0x12345678, cursorUsb.syncGeneration(), 1920, 1080, 0);
   updateCursor();
   updateCursorInput(0,0,false);
   updateCursorInput(0,0,true);
   assert(cursorDown);
   auto stale = cursorOwner;
-  configBluetooth.screen.rotation = 1;
+  hostScreen(1, 0x12345678, cursorUsb.syncGeneration(), 1920, 1080, 1);
   updateCursor();
   assert(!cursorDown && !contacts.move(stale,10,10));
   setPaused(false);
   TouchOwner held;
   assert(contacts.press(held,OwnerType::Button,0,4,1,2));
-  configBluetooth.screen = {};
   updateCursor();
   assert(contacts.move(held,50,50));
   assert(contacts.finish(held));
+  cursorPort.active = false;
+  setPaused(true);
+  cursorStarted = millis() - 30000;
+  updateCursor();
+  assert(!paused && !cursorRequested);
+  cursorPort.active = true;
 }
 
 void cursorSpeedAndClick() {
@@ -191,8 +343,12 @@ void cursorSpeedAndClick() {
   setPaused(true);
   for (int speed = 5; speed <= 60; ++speed) {
     // The app sends scaled dimensions in its existing screen heartbeat.
-    configBluetooth.screen = {uint16_t(lround(19200.0/speed)), uint16_t(lround(10800.0/speed)), 0};
+    const uint16_t w = uint16_t(lround(19200.0/speed)), h = uint16_t(lround(10800.0/speed));
+    hostScreen(0, 0x22345678, 0, w, h, 0);
     updateCursor();
+    hostScreen(1, 0x22345678, cursorUsb.syncGeneration(), w, h, 0);
+    updateCursor();
+    assert(cursorUsb.ready());
     cursorPoint = {axisMax / 2.f, axisMax / 2.f};
     updateCursorInput(0, 0, false);
     updateCursorInput(20, -10, true);
@@ -200,11 +356,14 @@ void cursorSpeedAndClick() {
     assert(fabs((cursorPoint.x / axisMax - .5f) * 1920 - 2*speed) < .3);
     assert(fabs((cursorPoint.y / axisMax - .5f) * 1080 + speed) < .3);
     const auto &click = reports.back();
-    assert(click[0] && click[1] == cursorId);
+    assert(click[0] && click[1] < 10);
+    const auto clickId = click[1];
     assert(pm::u16(click.data()+2) == coord(cursorPoint.x));
     assert(pm::u16(click.data()+4) == coord(cursorPoint.y));
     updateCursorInput(0, 0, false);
     assert(!cursorDown);
+    assert(!reports.back()[0] && reports.back()[1] == clickId);
+    tick += 10;
   }
   closeCursor();
   puts("PASS board cursor motion and HID click alignment at all 56 speeds");
@@ -263,6 +422,8 @@ void stress() {
   drain();
   // Validate all USB frames, including continuation packets, in delivery order.
   uint32_t held = 0;
+  uint32_t lifted = 0, lastUp[10] = {};
+  assert(reports.size() == reportTimes.size());
   for (size_t i=0;i<reports.size();) {
     const auto &first = reports[i];
     const int n = first[47];
@@ -274,12 +435,18 @@ void stress() {
     uint32_t seen=0, next=0;
     for (int j=0;j<n;j++) {
       const auto *p = reports[i+j/5].data()+(j%5)*9;
-      assert(p[1]>=4 && p[1]<20);
+      assert(p[1]<10);
       uint32_t bit = 1u << p[1];
       assert(!(seen & bit));
       seen |= bit;
-      if (p[0]) next |= bit;
-      else assert(held & bit);
+      if (p[0]) {
+        if (!(held & bit) && (lifted & bit)) assert(reportTimes[i] - lastUp[p[1]] >= 30);
+        next |= bit;
+      } else {
+        assert(held & bit);
+        lifted |= bit;
+        lastUp[p[1]] = reportTimes[i + (n>5)];
+      }
     }
     assert((held & seen)==held);
     held = next;
@@ -376,11 +543,132 @@ void tapIntervals() {
   puts("PASS app -> board: legacy, fixed, randomized, concurrent keys, wheel and timer wrap");
 }
 
+void usbCursorLink() {
+  clean();
+  cursorUsb.close();
+  cursorPort.sent.clear();
+  FILE *file = nullptr;
+  assert(fopen_s(&file, ".build/tests/host-cursor.bin", "rb") == 0);
+  uint8_t host[32];
+  assert(fread(host,1,sizeof(host),file) == sizeof(host));
+  fclose(file);
+  // Resynchronize after garbage and a split Android frame.
+  cursorPort.rx = {0xff,0x00};
+  cursorPort.rx.insert(cursorPort.rx.end(),host,host+8);
+  updateCursor();
+  assert(!cursorUsb.screen().width);
+  cursorPort.rx.insert(cursorPort.rx.end(),host+8,host+16);
+  updateCursor();
+  auto screen = cursorUsb.screen();
+  assert(screen.width == 960 && screen.height == 540 && screen.rotation == 0);
+  assert(cursorPort.sent.size() == 1 && !cursorPort.sent.back()[3]);
+  uint8_t burst[64];
+  for (int i = 0; i < 4; ++i) memcpy(burst + 16*i, host, 16);
+  assert(cursorPort.hostWrite(burst, sizeof(burst)));
+  assert(!cursorPort.hostWrite(host,16));
+  updateCursor();
+  assert(cursorPort.rx.empty() && cursorPort.sent.size() == 2);
+  assert(cursorPort.hostWrite(host,16));
+  updateCursor();
+  assert(cursorPort.rx.empty() && cursorPort.sent.size() == 3);
+  puts("PASS USB OUT FIFO rearmed after full and short transfers");
+  setPaused(true);
+  tick += 10;
+  cursorPort.busy = true;
+  updateCursor();
+  updateCursorInput(0,0,false);
+  updateCursorInput(0,0,true);
+  assert(!cursorDown && cursorDirty);
+  cursorPort.busy = false;
+  tick += 10;
+  updateCursor();
+  auto visible = cursorPort.sent.back();
+  assert(visible[3] == 1 && !cursorDirty);
+  assert(fopen_s(&file, ".build/tests/board-cursor.bin", "wb") == 0);
+  assert(fwrite(visible.data(),1,visible.size(),file) == 16);
+  fclose(file);
+  auto generation = pm::u16(visible.data()+13);
+  hostScreen(1,0xfe345678,generation-1,960,540,0);
+  updateCursor();
+  assert(!cursorUsb.ready());
+  hostScreen(1,0xfe345678,generation,960,540,0);
+  updateCursor();
+  assert(cursorUsb.ready());
+  updateCursorInput(0,0,false);
+  updateCursorInput(0,0,true);
+  assert(cursorDown);
+  auto owner = cursorOwner;
+  tick += 801;
+  updateCursor();
+  assert(paused && !cursorDown && !contacts.move(owner,0,0));
+  tick += 4200;
+  updateCursor();
+  assert(!paused && !cursorRequested);
+  // Eight hours of simulated idle time including timer wrap.
+  tick = 0xfffffe00u;
+  for (int i = 0; i < 8*3600; ++i) {
+    tick += 1000;
+    assert(cursorPort.hostWrite(host,16));
+    const auto before = cursorPort.sent.size();
+    updateCursor();
+    assert(cursorPort.rx.empty() && cursorPort.sent.size() == before + 1);
+    assert(cursorUsb.screen().width && !paused && cursorPort.sent.back()[3] == 0);
+  }
+  setPaused(true);
+  updateCursor();
+  assert(cursorPort.sent.back()[3] == 1);
+  cursorPort.rx.assign(host+16,host+32);
+  updateCursor();
+  assert(!paused && !cursorUsb.screen().width);
+  hostScreen(0,1,0,960,540,0);
+  setPaused(true);
+  updateCursor();
+  cursorPort.active = false;
+  updateCursor();
+  assert(!paused && !cursorRequested);
+  cursorPort.active = true;
+  puts("PASS USB cursor: handshake, backpressure, lost drag, 8h simulated idle, stop and detach");
+}
+
+void usbPresets() {
+  FILE *file = nullptr;
+  assert(fopen_s(&file, ".build/tests/usb-presets.bin", "rb") == 0);
+  setup();
+  assert(USB.vid == 0x222a && USB.pid == 1);
+  uint8_t command[8];
+  for (uint32_t pair : {0x222a0001u,0x0dfc0100u,0x0eef480du,0x303a1001u}) {
+    assert(fread(command, 1, sizeof(command), file) == sizeof(command));
+    const uint32_t before = activeUsbPair;
+    storedProfileBytes = 123;
+    assert(saveBluetoothConfig(command, sizeof(command)));
+    assert(storedProfileBytes == 123 && before == activeUsbPair);
+    setup();
+    assert(USB.vid == (pair >> 16) && USB.pid == (pair & 65535));
+  }
+  assert(fgetc(file) == EOF);
+  fclose(file);
+  command[4] ^= 1;
+  assert(!saveBluetoothConfig(command, 8));
+  command[4] ^= 1;
+  assert(!saveBluetoothConfig(command, 7));
+  Preferences::writable = false;
+  assert(!saveBluetoothConfig(command, 8));
+  Preferences::writable = true;
+  Preferences::stored = 0x12345678;
+  assert(usbIdentity::load() == 0x303a1001);
+  puts("PASS app -> board USB presets, reboot, layout isolation, invalid pair and write failure");
+}
+
 int main() {
+  usbPresets();
+  usbCursorLink();
   tapIntervals();
   isolation();
   fullMapping();
   congestion();
+  reuseTiming();
+  cancelDuringCooldown();
+  fastRepress();
   automationAndTimeout();
   remoteAndCursor();
   cursorSpeedAndClick();

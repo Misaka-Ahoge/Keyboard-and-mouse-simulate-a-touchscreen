@@ -12,6 +12,7 @@ struct TouchFrame {
 
   uint8_t reports[MaxReports][ReportBytes] = {};
   uint8_t contacts = 0;
+  uint16_t released = 0;  // Local bookkeeping, never serialized.
 
   uint8_t *addContact() {
     const uint8_t index = contacts++;
@@ -37,10 +38,12 @@ class TouchFrames {
 public:
   constexpr uint8_t size() const { return (head + 32 - tail) % 32; }
   const uint8_t *front() const { return frames[tail].frame.reports[report]; }
-  void advance() {
-    if (++report < frames[tail].frame.reportCount()) return;
+  uint16_t advance() {
+    if (++report < frames[tail].frame.reportCount()) return 0;
+    const uint16_t released = frames[tail].frame.released;
     report = 0;
     tail = (tail + 1) % 32;
+    return released;
   }
   void reset() { head = tail = report = 0; }
   bool push(const TouchFrame &frame, bool move) {

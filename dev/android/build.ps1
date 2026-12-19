@@ -1,4 +1,4 @@
-param([string]$Sdk = (Join-Path $PSScriptRoot 'sdk'))
+﻿param([string]$Sdk = (Join-Path $PSScriptRoot 'sdk'))
 $ErrorActionPreference = 'Stop'
 $android = Join-Path $Sdk 'platforms/android-36/android.jar'
 $tools = Join-Path $Sdk 'build-tools/36.0.0'
@@ -14,6 +14,7 @@ $classes = Join-Path $work 'classes'
 $out = Join-Path $PSScriptRoot 'out'
 New-Item -ItemType Directory -Force -Path $classes, $out | Out-Null
 $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Recurse -File -Filter '*.java' | ForEach-Object FullName)
+$sources += (Join-Path $PSScriptRoot '../shared/UsbPreset.java')
 $manifest = Join-Path $PSScriptRoot 'AndroidManifest.xml'
 $unsigned = Join-Path $work 'unsigned.apk'
 $aligned = Join-Path $work 'aligned.apk'

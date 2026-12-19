@@ -1,17 +1,25 @@
 #include <Arduino.h>
+#include <USBVendor.h>
 #include "WireLink.h"
 #include "TouchManager.h"
+#include "UsbIdentity.h"
 #include "ConfigBluetooth.h"
+#include "CursorUsb.h"
 #include "JoystickMotion.h"
 #include "ProfileStore.h"
 
 USBHID hid;
 TouchHid touch(hid);
+// Construction registers the descriptor. CursorUsb owns the TinyUSB FIFO
+// directly, so do not allocate USBVendor's separate receive queue.
+USBVendor cursorPort;
+CursorUsb cursorUsb;
 TouchManager contacts(touch);
 HardwareSerial &boardUart = Serial1;
 pm::Reader reader;
 pm::Reader diagnosticReader;
 ProfileStore profileStore;
+uint32_t activeUsbPair = 0;
 constexpr uint16_t axisMax = 32767;
 constexpr uint16_t unplacedAxis = 0xffff;
 constexpr uint8_t headerSize = 27;
@@ -90,12 +98,11 @@ Point dragPoint[maxActions] = {};
 uint16_t cameraIdleMs = 80;
 bool cameraInputActive = false;
 constexpr uint8_t cursorId = 3;
-constexpr uint32_t cursorWaitMs = 30000;
+constexpr uint32_t cursorWaitMs = 5000;
 bool cursorRequested = false, cursorDown = false, cursorArmed = false, cursorDirty = false;
-bool cursorConnectedWhileMapping = false;
 uint32_t cursorStarted = 0, cursorSentAt = 0;
 Point cursorPoint = {};
-ConfigBluetooth::Screen cursorGeometry = {};
+CursorUsb::Screen cursorGeometry = {};
 uint32_t cursorMoves = 0, cursorSends = 0, cursorDeferrals = 0;
 
 bool uniqueAction(const Profile &value, uint8_t index) {
@@ -207,8 +214,10 @@ void reportStatus() {
   Serial.printf("PM2 CURSOR waiting=%u ready=%u down=%u connected_while_mapping=%u\n",
                 unsigned(cursorRequested && !cursorGeometry.width),
                 unsigned(cursorRequested && cursorGeometry.width), unsigned(cursorDown),
-                unsigned(cursorConnectedWhileMapping));
-  Serial.printf("PM2 OPTIONS build=1.3.10-tap-gap joy_start=%u idle=%u-%u touch_ms=%u toggle=%u cursor_moves=%lu cursor_sent=%lu cursor_deferred=%lu\n",
+                unsigned(!paused && cursorUsb.screen().width));
+  cursorUsb.printStatus();
+  Serial.printf("PM2 USB vid=%04X pid=%04X\n", unsigned(activeUsbPair >> 16), unsigned(activeUsbPair & 0xffff));
+  Serial.printf("PM2 OPTIONS build=1.5.1-touch-reuse joy_start=%u idle=%u-%u touch_ms=%u toggle=%u cursor_moves=%lu cursor_sent=%lu cursor_deferred=%lu\n",
                 unsigned(profile.motion.joyStartPercent), unsigned(profile.motion.cameraIdle.low),
                 unsigned(profile.motion.cameraIdle.high), unsigned(profile.touchIntervalMs), unsigned(profile.motion.toggle),
                 static_cast<unsigned long>(cursorMoves), static_cast<unsigned long>(cursorSends),
@@ -317,10 +326,11 @@ void resetCursorInput() {
 }
 
 void closeCursor() {
-  if (!cursorRequested && !cursorConnectedWhileMapping) return;
-  cursorConnectedWhileMapping = false;
-  configBluetooth.closeCursor();
-  if (cursorRequested) resetCursorInput();
+  if (!paused) return;
+  paused = false;
+  resetCursorInput();
+  cursorUsb.invalidate();
+  cursorDirty = true;
 }
 
 void setMode(uint8_t next) {
@@ -353,27 +363,16 @@ bool movePoint(const TouchOwner &owner, Point p) {
 }
 
 void setPaused(bool value) {
-  paused = value;
+  if (!value) { closeCursor(); return; }
   resetCursorInput();
-  if (!paused) {
-    const auto screen = configBluetooth.cursorScreen();
-    cursorConnectedWhileMapping = screen.width != 0;
-    if (cursorConnectedWhileMapping) {
-      configBluetooth.notifyCursor(0, 0, false, screen.rotation, false);
-      cursorSentAt = millis();
-    } else configBluetooth.closeCursor();
-  } else {
-    cursorConnectedWhileMapping = false;
-    if (!configBluetooth.openCursor()) return;
-    cursorRequested = true;
-    cursorDirty = true;
-    cursorStarted = millis();
-    cursorPoint = {axisMax / 2.0f, axisMax / 2.0f};
-  }
+  paused = cursorRequested = cursorDirty = true;
+  cursorUsb.invalidate();
+  cursorStarted = millis();
+  cursorPoint = {axisMax / 2.0f, axisMax / 2.0f};
 }
 
 void updateCursorInput(int16_t dx, int16_t dy, bool left) {
-  if (!cursorGeometry.width || !configBluetooth.cursorScreen().width) return;
+  if (!cursorGeometry.width || !cursorUsb.ready()) return;
   Point next = {constrain(cursorPoint.x + dx * float(axisMax) / cursorGeometry.width, 0.f, float(axisMax)),
                 constrain(cursorPoint.y + dy * float(axisMax) / cursorGeometry.height, 0.f, float(axisMax))};
   bool moved = next.x != cursorPoint.x || next.y != cursorPoint.y;
@@ -392,30 +391,36 @@ void updateCursorInput(int16_t dx, int16_t dy, bool left) {
 }
 
 void updateCursor() {
-  if (!cursorRequested && !cursorConnectedWhileMapping) return;
-  auto geometry = configBluetooth.cursorScreen();
+  bool received = cursorUsb.tick();
+  auto geometry = cursorUsb.screen();
   uint32_t now = millis();
   if (!geometry.width) {
-    if (cursorConnectedWhileMapping || cursorGeometry.width || now - cursorStarted >= cursorWaitMs) closeCursor();
-    return;
-  }
-  if (cursorConnectedWhileMapping) {
-    if (now - cursorSentAt >= 200) {
-      configBluetooth.notifyCursor(0, 0, false, geometry.rotation, false);
-      cursorSentAt = now;
+    if (cursorRequested && (cursorGeometry.width || now - cursorStarted >= cursorWaitMs)) {
+      setPaused(false);
     }
     return;
+  }
+  if (!cursorRequested) {
+    if (received || cursorDirty)
+      cursorDirty = !cursorUsb.send(0, 0, false, geometry.rotation, false);
+    return;
+  }
+  if (!cursorUsb.ready() && (cursorOwner || cursorArmed)) {
+    contacts.finish(cursorOwner);
+    cursorDown = cursorArmed = false;
+    cursorDirty = true;
   }
   if (geometry.width != cursorGeometry.width || geometry.height != cursorGeometry.height ||
       geometry.rotation != cursorGeometry.rotation) {
     contacts.finish(cursorOwner);
     cursorDown = cursorArmed = false;
     cursorGeometry = geometry;
+    cursorUsb.invalidate();
     touch.setRotation(geometry.rotation);
     cursorDirty = true;
   }
   if (now - cursorSentAt >= (cursorDirty ? 8u : 200u)) {
-    if (configBluetooth.notifyCursor(lroundf(cursorPoint.x), lroundf(cursorPoint.y), cursorDown, geometry.rotation, true)) {
+    if (cursorUsb.send(lroundf(cursorPoint.x), lroundf(cursorPoint.y), cursorDown, geometry.rotation, true)) {
       cursorDirty = false;
       ++cursorSends;
     } else ++cursorDeferrals;
@@ -719,6 +724,11 @@ bool saveProfile(const uint8_t *p, size_t n) {
   return true;
 }
 
+bool saveBluetoothConfig(const uint8_t *p, size_t n) {
+  if (n == usbIdentity::commandSize) return usbIdentity::save(p, n);
+  return saveProfile(p, n);
+}
+
 void config(const uint8_t *p, size_t n) {
   uint8_t ok = saveProfile(p, n);
   pm::send(boardUart, pm::Ack, &ok, 1);
@@ -844,9 +854,12 @@ void setup() {
     if (n) hasProfile = decodeProfile(saved, n, profile);
     if (hasProfile) touch.setMoveIntervalMs(profile.touchIntervalMs);
   }
+  activeUsbPair = usbIdentity::load();
+  USB.VID(uint16_t(activeUsbPair >> 16));
+  USB.PID(uint16_t(activeUsbPair));
   hid.begin();
   USB.productName("USB Touchscreen");
-  USB.firmwareVersion(0x0101);
+  USB.firmwareVersion(0x0151);
   USB.begin();
 }
 
@@ -855,7 +868,7 @@ void loop() {
     if (type == 'D' && !n) reportStatus();
   });
   reader.read(boardUart, packet);
-  configBluetooth.tick(saveProfile);
+  configBluetooth.tick(saveBluetoothConfig);
   if (mode && millis() - lastLink >= pm::Timeout) setMode(0);
   updateCursor();
   if (!serviceContacts()) {

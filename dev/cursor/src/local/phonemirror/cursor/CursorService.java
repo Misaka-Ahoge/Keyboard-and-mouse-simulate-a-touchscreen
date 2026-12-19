@@ -1,138 +1,111 @@
 package local.phonemirror.cursor;
 
-import android.annotation.SuppressLint;
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import android.app.PendingIntent;
-import android.app.Service;
-import android.bluetooth.BluetoothAdapter;
-import android.bluetooth.BluetoothDevice;
-import android.bluetooth.BluetoothGatt;
-import android.bluetooth.BluetoothGattCallback;
-import android.bluetooth.BluetoothGattCharacteristic;
-import android.bluetooth.BluetoothGattDescriptor;
-import android.bluetooth.BluetoothGattService;
-import android.bluetooth.BluetoothManager;
-import android.bluetooth.BluetoothProfile;
-import android.bluetooth.BluetoothStatusCodes;
-import android.bluetooth.le.BluetoothLeScanner;
-import android.bluetooth.le.ScanCallback;
-import android.bluetooth.le.ScanFilter;
-import android.bluetooth.le.ScanResult;
-import android.bluetooth.le.ScanSettings;
-import android.content.Intent;
-import android.graphics.Canvas;
-import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.Path;
-import android.graphics.PointF;
-import android.graphics.PixelFormat;
+import android.app.*;
+import android.content.*;
+import android.graphics.*;
 import android.hardware.display.DisplayManager;
-import android.os.Handler;
-import android.os.IBinder;
-import android.os.Looper;
-import android.os.ParcelUuid;
-import android.os.SystemClock;
+import android.hardware.usb.*;
+import android.os.*;
 import android.provider.Settings;
-import android.view.Gravity;
-import android.view.View;
-import android.view.WindowManager;
+import android.view.*;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicReference;
 
-import java.util.List;
-import java.util.UUID;
-
-@SuppressLint("MissingPermission")
 public final class CursorService extends Service {
     static volatile String status = "等待启动";
-    private static final UUID CURSOR_SERVICE = UUID.fromString("3a1d0090-a002-4e58-b127-41811ba67308");
-    private static final UUID CURSOR_DATA = UUID.fromString("3a1d0091-a002-4e58-b127-41811ba67308");
-    private static final UUID CURSOR_SCREEN = UUID.fromString("3a1d0092-a002-4e58-b127-41811ba67308");
-    private static final UUID CLIENT_CONFIG = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
-    private static final int LIMIT = 32767;
-    private final CursorSpeed speed = new CursorSpeed();
+    static final String ENABLED = "usbEnabled";
+    private static final String GRANT = "local.phonemirror.cursor.RECONNECT";
     private final Handler main = new Handler(Looper.getMainLooper());
-    private BluetoothLeScanner scanner;
-    private volatile BluetoothGatt gatt;
-    private BluetoothGattCharacteristic cursorScreen;
+    private final CursorSpeed speed = new CursorSpeed();
+    private final HandlerThread io = new HandlerThread("cursor-usb");
+    private Handler worker;
+    private UsbManager manager;
     private WindowManager window;
     private CursorView cursorView;
-    private boolean subscribed, receivedCursor, stopping;
-    private long lastCursor;
-    private final Runnable timeout = this::awaitNextCursor;
-    private final Runnable retryScan = this::startScan;
-    private final Object cursorPacketLock = new Object();
-    private byte[] latestCursorPacket;
-    private final Runnable deliverCursor = () -> {
-        byte[] packet;
-        synchronized (cursorPacketLock) {
-            packet = latestCursorPacket;
-            latestCursorPacket = null;
-        }
-        if (packet != null && subscribed) consume(packet);
-    };
-    private final Runnable heartbeat = new Runnable() {
-        @Override public void run() {
-            if (!subscribed || gatt == null) return;
-            if (!Settings.canDrawOverlays(CursorService.this)) {
-                finish("悬浮窗权限已关闭，请重新授权。");
+    private Link link;
+    private boolean registered, stopping, awake;
+    private int requestedDevice = -1, backoff = 1;
+    private long lastVisible;
+    private final Runnable reconnect = this::connect;
+    private final Runnable heartbeat = this::sendScreen;
+
+    private final BroadcastReceiver events = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (stopping) return;
+            String action = intent.getAction();
+            if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
+                UsbDevice removed = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice.class);
+                if (removed != null && link != null && removed.getDeviceId() != link.board.device().getDeviceId()) return;
+                requestedDevice = -1;
+                disconnect();
+            }
+            if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                awake = false;
+                disconnect();
+                main.removeCallbacks(reconnect);
+                status = "熄屏待机，亮屏后自动连接。";
                 return;
             }
-            if (receivedCursor && SystemClock.elapsedRealtime() - lastCursor >= 600) {
-                awaitNextCursor();
-                return;
-            }
-            var bounds = window.getMaximumWindowMetrics().getBounds();
-            int w = bounds.width(), h = bounds.height();
-            int rotation = rotation();
-            int requested = getSharedPreferences(CursorSpeed.PREFS, MODE_PRIVATE)
-                    .getInt(CursorSpeed.KEY, CursorSpeed.DEFAULT);
-            byte[] packet = speed.screenPacket(w, h, rotation, requested);
-            if (cursorView != null && cursorView.rotation != rotation) cursorView.setVisibility(View.INVISIBLE);
-            try {
-                gatt.writeCharacteristic(cursorScreen, packet, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
-            } catch (IllegalStateException | SecurityException error) {
-                finish("无法向板 2 发送屏幕信息。请检查蓝牙权限后重试。");
-                return;
-            }
-            main.postDelayed(this, 150);
+            awake = getSystemService(PowerManager.class).isInteractive();
+            if (awake && link == null) retryIn(0);
         }
     };
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
-        if (intent != null && "stop".equals(intent.getAction())) {
+        SharedPreferences prefs = getSharedPreferences(CursorSpeed.PREFS, MODE_PRIVATE);
+        if ((intent != null && "stop".equals(intent.getAction())) || !prefs.getBoolean(ENABLED, false)) {
+            finish("光标服务已停止。");
+            return START_NOT_STICKY;
+        }
+        if (registered) {
+            requestedDevice = -1;
+            if (link == null) retryIn(0);
+            return START_STICKY;
+        }
+        manager = getSystemService(UsbManager.class);
+        try {
+            startNotification();
+        } catch (SecurityException | IllegalStateException denied) {
+            status = "无法恢复 USB 权限，请连接板 2 后重新启动光标服务。";
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (gatt != null || scanner != null || cursorView != null) return START_NOT_STICKY;
-        createNotification();
-        if (!Settings.canDrawOverlays(this)) {
-            finish("请先允许悬浮窗权限。");
+        if (!Settings.canDrawOverlays(this) || !addOverlay()) {
+            finish("请先允许悬浮窗权限，再启动光标服务。");
             return START_NOT_STICKY;
         }
-        stopping = false;
-        if (!addOverlay()) return START_NOT_STICKY;
-        startScan();
-        return START_NOT_STICKY;
+        io.start();
+        worker = new Handler(io.getLooper());
+        IntentFilter filter = new IntentFilter(GRANT);
+        filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+        filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_USER_PRESENT);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        registerReceiver(events, filter, RECEIVER_NOT_EXPORTED);
+        registered = true;
+        awake = getSystemService(PowerManager.class).isInteractive();
+        connect();
+        return START_STICKY;
     }
 
-    private void createNotification() {
-        NotificationManager manager = getSystemService(NotificationManager.class);
-        CharSequence appName = getApplicationInfo().loadLabel(getPackageManager());
-        manager.createNotificationChannel(new NotificationChannel("cursor", appName, NotificationManager.IMPORTANCE_LOW));
+    private void startNotification() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        CharSequence name = getApplicationInfo().loadLabel(getPackageManager());
+        nm.createNotificationChannel(new NotificationChannel("cursor", name, NotificationManager.IMPORTANCE_LOW));
         PendingIntent stop = PendingIntent.getService(this, 7,
                 new Intent(this, CursorService.class).setAction("stop"), PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent settings = PendingIntent.getActivity(this, 8,
+                new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         Notification notification = new Notification.Builder(this, "cursor")
                 .setSmallIcon(android.R.drawable.ic_menu_compass)
-                .setContentTitle(appName)
-                .setContentText("按光标启停键显示光标（默认 End）")
+                .setContentTitle(name).setContentIntent(settings)
+                .setContentText("USB 光标服务运行中，按启停键切换（默认 End）")
                 .setOngoing(true)
-                .addAction(new Notification.Action.Builder(null, "停止", stop).build())
-                .build();
-        startForeground(7, notification,
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+                .addAction(new Notification.Action.Builder(null, "停止", stop).build()).build();
+        startForeground(7, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
     }
 
     private boolean addOverlay() {
@@ -141,202 +114,220 @@ public final class CursorService extends Service {
         WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE |
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN |
-                        WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE |
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                 PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.TOP | Gravity.LEFT;
         params.setFitInsetsTypes(0);
         params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-        // Android uses the window alpha to decide whether touches can pass through it.
         params.alpha = .78f;
         cursorView.setVisibility(View.INVISIBLE);
         try {
             window.addView(cursorView, params);
             return true;
         } catch (WindowManager.BadTokenException | SecurityException error) {
-            finish("悬浮窗权限未生效，请重新开启后重试。");
+            cursorView = null;
             return false;
         }
     }
 
-    private void startScan() {
-        BluetoothManager manager = getSystemService(BluetoothManager.class);
-        BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
-        scanner = adapter == null || !adapter.isEnabled() ? null : adapter.getBluetoothLeScanner();
-        if (scanner == null) {
-            finish("请先打开蓝牙。");
-            return;
-        }
-        status = "等待开启板 2 的光标模式（默认 End）…";
-        try {
-            scanner.startScan(List.of(new ScanFilter.Builder().setServiceUuid(new ParcelUuid(CURSOR_SERVICE)).build()),
-                    new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scan);
-        } catch (IllegalStateException | SecurityException error) {
-            finish("无法启动蓝牙扫描，请重试。");
-        }
+    private void retryIn(int seconds) {
+        main.removeCallbacks(reconnect);
+        if (awake && !stopping) main.postDelayed(reconnect, seconds * 1000L);
     }
 
-    private final ScanCallback scan = new ScanCallback() {
-        @Override public void onScanResult(int type, ScanResult result) {
-            main.post(() -> {
-                if (scanner == null || stopping) return;
-                stopScan();
-                main.removeCallbacks(timeout);
-                status = "已找到第 2 块板，正在连接…";
-                main.postDelayed(timeout, 12000);
-                try {
-                    gatt = result.getDevice().connectGatt(CursorService.this, false, callback,
-                            BluetoothDevice.TRANSPORT_LE);
-                } catch (SecurityException error) {
-                    finish("请允许附近设备权限后重试。");
-                    return;
+    private void retry(String message) {
+        status = message;
+        retryIn(backoff);
+        backoff = Math.min(8, backoff * 2);
+    }
+
+    private void connect() {
+        if (stopping || !awake || link != null) return;
+        try {
+            CursorDevice board = CursorDevice.find(manager);
+            if (board == null) {
+                requestedDevice = -1;
+                retry("等待连接板 2 的 USB 数据线…");
+                return;
+            }
+            if (!manager.hasPermission(board.device())) {
+                if (requestedDevice != board.device().getDeviceId()) {
+                    requestedDevice = board.device().getDeviceId();
+                    board.request(this, GRANT);
                 }
-                if (gatt == null) finish("无法连接第 2 块板。");
-            });
+                retry("等待 USB 授权。若已拒绝，可在 App 内再次点启动。");
+                return;
+            }
+            requestedDevice = -1;
+            status = "正在与板 2 同步…";
+            link = new Link(board);
+            sendScreen();
+            if (link != null) worker.post(link);
+        } catch (SecurityException | IllegalStateException | IllegalArgumentException unavailable) {
+            disconnect();
+            retry("USB 暂不可用，正在重试。请检查连接和 USB 权限。");
         }
-        @Override public void onScanFailed(int error) { main.post(() -> {
-            if (scanner != null && !stopping) finish("蓝牙扫描失败，请重试。");
-        }); }
-    };
+    }
 
     private int rotation() {
-        return getSystemService(DisplayManager.class).getDisplay(android.view.Display.DEFAULT_DISPLAY).getRotation();
+        return getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY).getRotation();
     }
 
-    private final BluetoothGattCallback callback = new BluetoothGattCallback() {
-        @Override public void onConnectionStateChange(BluetoothGatt link, int result, int state) {
-            main.post(() -> {
-                if (link != gatt) return;
-                if (result != BluetoothGatt.GATT_SUCCESS || state == BluetoothProfile.STATE_DISCONNECTED) {
-                    awaitNextCursor();
-                } else if (state == BluetoothProfile.STATE_CONNECTED && !link.discoverServices()) {
-                    finish("无法读取第 2 块板的光标服务。");
-                }
-            });
-        }
-
-        @Override public void onServicesDiscovered(BluetoothGatt link, int result) {
-            main.post(() -> {
-                if (link != gatt) return;
-                if (result != BluetoothGatt.GATT_SUCCESS) {
-                    finish("无法读取第 2 块板的光标服务。"); return;
-                }
-                BluetoothGattService service = link.getService(CURSOR_SERVICE);
-                var data = service == null ? null : service.getCharacteristic(CURSOR_DATA);
-                cursorScreen = service == null ? null : service.getCharacteristic(CURSOR_SCREEN);
-                if (data == null || cursorScreen == null) {
-                    finish("没有找到完整的光标服务，请确认板 2 已更新。"); return;
-                }
-                if (!link.setCharacteristicNotification(data, true)) {
-                    finish("无法启用光标通知。"); return;
-                }
-                BluetoothGattDescriptor descriptor = data.getDescriptor(CLIENT_CONFIG);
-                if (descriptor == null) {
-                    finish("光标服务缺少通知描述符。"); return;
-                }
-                if (link.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                        != BluetoothStatusCodes.SUCCESS) finish("无法启用光标通知。");
-            });
-        }
-
-        @Override public void onDescriptorWrite(BluetoothGatt link, BluetoothGattDescriptor descriptor, int result) {
-            main.post(() -> {
-                if (link != gatt || !CLIENT_CONFIG.equals(descriptor.getUuid())) return;
-                if (result != BluetoothGatt.GATT_SUCCESS) finish("光标通知启用失败。");
-                else {
-                    subscribed = true;
-                    status = "已连接板 2，正在等待光标数据…";
-                    link.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
-                    main.post(heartbeat);
-                }
-            });
-        }
-
-        @Override public void onCharacteristicChanged(BluetoothGatt link, BluetoothGattCharacteristic item, byte[] value) {
-            if (!CURSOR_DATA.equals(item.getUuid()) || value.length < 9 || value[0] != 1) return;
-            synchronized (cursorPacketLock) {
-                if (link != gatt) return;
-                if (latestCursorPacket == null) main.post(deliverCursor);
-                // The board sends absolute coordinates, so superseded samples can be dropped.
-                latestCursorPacket = value;
-            }
-        }
-    };
-
-    private void consume(byte[] packet) {
-        if (cursorView == null) return;
-        int x = (packet[2] & 255) | ((packet[3] & 255) << 8);
-        int y = (packet[4] & 255) | ((packet[5] & 255) << 8);
-        if (x > LIMIT || y > LIMIT || (packet[7] != 0 && packet[7] != 1)) return;
-        lastCursor = SystemClock.elapsedRealtime();
-        receivedCursor = true;
-        speed.setDragging(packet[7] == 1 && packet[6] == 1);
-        main.removeCallbacks(timeout);
-        if (packet[7] == 0) {
-            cursorView.setVisibility(View.INVISIBLE);
-            status = "普通映射已启用。按光标启停键显示光标。";
+    private void sendScreen() {
+        main.removeCallbacks(heartbeat);
+        if (link == null) return;
+        if (!Settings.canDrawOverlays(this)) {
+            finish("悬浮窗权限已关闭，请重新授权。");
             return;
         }
-        if (packet[8] != rotation()) return;
-        cursorView.rotation = packet[8];
-        cursorView.setPosition(x / (float) LIMIT, y / (float) LIMIT);
-        cursorView.setVisibility(View.VISIBLE);
-        status = "光标模式已启用。再按光标启停键恢复映射。";
+        if (cursorView.wasAttached && !cursorView.isAttachedToWindow() && !addOverlay()) {
+            finish("悬浮窗无法显示，请检查权限后重新启动。");
+            return;
+        }
+        var bounds = window.getMaximumWindowMetrics().getBounds();
+        int orientation = rotation();
+        boolean stale = cursorView.getVisibility() == View.VISIBLE &&
+                SystemClock.elapsedRealtime() - lastVisible >= 700;
+        if (cursorView.rotation != orientation || stale) {
+            cursorView.setVisibility(View.INVISIBLE);
+            speed.setDragging(false);
+            link.wire.acknowledge(-1);
+        }
+        int requested = getSharedPreferences(CursorSpeed.PREFS, MODE_PRIVATE)
+                .getInt(CursorSpeed.KEY, CursorSpeed.DEFAULT);
+        link.outgoing.set(link.wire.screen(speed.screenPacket(bounds.width(), bounds.height(), orientation, requested)));
+        main.postDelayed(heartbeat, cursorView.getVisibility() == View.VISIBLE ? 200 : 1000);
     }
 
-    private void stopScan() {
-        if (scanner != null) {
-            try { scanner.stopScan(scan); } catch (IllegalStateException | SecurityException ignored) { }
-            scanner = null;
+    private void display(Link source) {
+        CursorWire.Report state = source.latest.getAndSet(null);
+        if (link != source || state == null || stopping) return;
+        backoff = 1;
+        if (state.rotation() != rotation()) {
+            sendScreen();
+            return;
+        }
+        cursorView.rotation = state.rotation();
+        speed.setDragging(state.down());
+        if (state.visible()) {
+            lastVisible = SystemClock.elapsedRealtime();
+            cursorView.setPosition(state.x() / (float)CursorWire.LIMIT, state.y() / (float)CursorWire.LIMIT);
+            cursorView.setVisibility(View.VISIBLE);
+            status = "USB 光标已显示。再按启停键恢复普通映射。";
+        } else {
+            cursorView.setVisibility(View.INVISIBLE);
+            status = "USB 已连接。按光标启停键显示光标。";
+        }
+        // Only acknowledge a new display state. A reply to every hidden
+        // heartbeat would make the two endpoints continuously echo each other.
+        if (source.wire.acknowledge(state.generation())) sendScreen();
+    }
+
+    // One worker owns opening, all bulk transfers and closing. A short read
+    // timeout is normal while idle. Only 5s without valid replies is a fault.
+    private final class Link implements Runnable {
+        final CursorDevice board;
+        final CursorWire wire = new CursorWire(ThreadLocalRandom.current().nextInt());
+        final AtomicReference<byte[]> outgoing = new AtomicReference<>();
+        final AtomicReference<CursorWire.Report> latest = new AtomicReference<>();
+        volatile boolean cancelled;
+        Link(CursorDevice device) { board = device; }
+
+        @Override public void run() {
+            if (cancelled) return;
+            UsbDeviceConnection usb = null;
+            String failure = "USB 连接已结束。";
+            try {
+                usb = manager.openDevice(board.device());
+                if (usb == null) {
+                    failure = "Android 未能打开板 2 的 USB 设备，请重新插拔并允许 USB 访问。";
+                    return;
+                }
+                if (!usb.claimInterface(board.data(), false)) {
+                    failure = "无法占用板 2 的 USB 数据接口，请断开其他占用该接口的应用后重试。";
+                    return;
+                }
+                try {
+                    failure = exchange(usb);
+                } finally {
+                    if (cancelled) write(usb, wire.screen(null));
+                    usb.releaseInterface(board.data());
+                }
+            } catch (SecurityException | IllegalStateException | IllegalArgumentException lost) {
+                failure = "板 2 USB 通信异常：" + lost.getClass().getSimpleName() + "。请重新插拔后重试。";
+            } finally {
+                if (usb != null) usb.close();
+                final String result = failure;
+                main.post(() -> {
+                    if (link != this) return;
+                    disconnect();
+                    retry(result);
+                });
+            }
+        }
+
+        private boolean write(UsbDeviceConnection usb, byte[] packet) {
+            return usb.bulkTransfer(board.output(), packet, packet.length, 150) == packet.length;
+        }
+
+        private String exchange(UsbDeviceConnection usb) {
+            byte[] buffer = new byte[64];
+            long lastReply = SystemClock.elapsedRealtime();
+            boolean visible = false;
+            long receivedBytes = 0;
+            int invalidTransfers = 0;
+            while (!cancelled && SystemClock.elapsedRealtime() - lastReply < 5000) {
+                byte[] screen = outgoing.getAndSet(null);
+                if (screen != null && !write(usb, screen))
+                    return "USB 已打开，但向板 2 发送数据失败，请检查数据线或 USB 转接头。";
+                int count = usb.bulkTransfer(board.input(), buffer, buffer.length, visible ? 50 : 250);
+                if (count > 0) receivedBytes += count;
+                CursorWire.Report last = null;
+                for (int off = 0; off + CursorWire.SIZE <= count; off += CursorWire.SIZE) {
+                    var report = wire.parse(buffer, off);
+                    if (report != null) last = report;
+                    else invalidTransfers++;
+                }
+                if (last != null) {
+                    lastReply = SystemClock.elapsedRealtime();
+                    visible = last.visible();
+                    if (latest.getAndSet(last) == null) main.post(() -> display(this));
+                } else if (count < 0) SystemClock.sleep(5);
+            }
+            if (cancelled) return "USB 光标服务已断开。";
+            if (receivedBytes == 0)
+                return "已连接板 2，但 5 秒内没有收到 USB 数据。请确认板 2 固件已更新，并尝试重新插拔。";
+            return "收到板 2 USB 数据，但未获得有效响应（累计 " + receivedBytes + " 字节，" +
+                    invalidTransfers + " 个无效帧）。请确认固件与 App 版本匹配。";
         }
     }
 
-    private void closeLink() {
-        main.removeCallbacks(timeout);
+    private void disconnect() {
         main.removeCallbacks(heartbeat);
-        subscribed = receivedCursor = false;
+        if (link != null) link.cancelled = true;
+        link = null;
         speed.setDragging(false);
-        cursorScreen = null;
         if (cursorView != null) cursorView.setVisibility(View.INVISIBLE);
-        BluetoothGatt link;
-        synchronized (cursorPacketLock) {
-            link = gatt;
-            gatt = null;
-            latestCursorPacket = null;
-            main.removeCallbacks(deliverCursor);
-        }
-        if (link != null) {
-            try { link.disconnect(); } catch (Exception ignored) { }
-            try { link.close(); } catch (Exception ignored) { }
-        }
-    }
-
-    private void awaitNextCursor() {
-        closeLink();
-        if (stopping) return;
-        status = "蓝牙已断开，正在准备重新寻找板 2…";
-        main.removeCallbacks(retryScan);
-        main.postDelayed(retryScan, 1500);
     }
 
     private void finish(String message) {
         stopping = true;
         status = message;
+        getSharedPreferences(CursorSpeed.PREFS, MODE_PRIVATE).edit().putBoolean(ENABLED, false).apply();
         stopSelf();
     }
 
     @Override public void onDestroy() {
+        stopping = true;
         main.removeCallbacksAndMessages(null);
-        stopScan();
-        closeLink();
-        if (cursorView != null && window != null) {
+        if (registered) unregisterReceiver(events);
+        disconnect();
+        if (worker != null) io.quitSafely();
+        if (cursorView != null) {
             try { window.removeView(cursorView); } catch (IllegalArgumentException ignored) { }
             cursorView = null;
         }
-        if (!stopping) status = "光标服务已停止。";
-        stopping = true;
         super.onDestroy();
     }
 
@@ -347,6 +338,12 @@ public final class CursorService extends Service {
         private final PointF position = new PointF(.5f, .5f);
         private final float haloRadius;
         private int rotation = -1;
+        private boolean wasAttached;
+
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            wasAttached = true;
+        }
 
         CursorView() {
             super(CursorService.this);
