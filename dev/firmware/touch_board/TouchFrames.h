@@ -12,7 +12,10 @@ struct TouchFrame {
 
   uint8_t reports[MaxReports][ReportBytes] = {};
   uint8_t contacts = 0;
-  uint16_t released = 0;  // Local bookkeeping, never serialized.
+  // Local bookkeeping, never serialized. A frame changes at most one
+  // finger, except for an explicit release-all.
+  uint16_t released = 0, pressed = 0;
+  uint16_t actionKey = 0; // Zero for movement and explicit reset.
 
   uint8_t *addContact() {
     const uint8_t index = contacts++;
@@ -37,13 +40,18 @@ class TouchFrames {
   uint8_t head = 0, tail = 0, report = 0;
 public:
   constexpr uint8_t size() const { return (head + 32 - tail) % 32; }
-  const uint8_t *front() const { return frames[tail].frame.reports[report]; }
-  uint16_t advance() {
-    if (++report < frames[tail].frame.reportCount()) return 0;
-    const uint16_t released = frames[tail].frame.released;
+  const TouchFrame &frontFrame() const { return frames[tail].frame; }
+  bool starting() const { return report == 0; }
+  const uint8_t *front(uint16_t scanTime) {
+    // Timestamp both packets together when the frame actually starts.
+    if (starting()) frames[tail].frame.finish(scanTime);
+    return frames[tail].frame.reports[report];
+  }
+  bool advance() {
+    if (++report < frames[tail].frame.reportCount()) return false;
     report = 0;
     tail = (tail + 1) % 32;
-    return released;
+    return true;
   }
   void reset() { head = tail = report = 0; }
   bool push(const TouchFrame &frame, bool move) {

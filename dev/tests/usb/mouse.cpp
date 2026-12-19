@@ -28,8 +28,8 @@ int main() {
   assert(!delivered.back().buttons);
   for (unsigned i=0; i<100; ++i) input.onReport(1,0,press,4);
   input.onReport(1,0,release,4);
-  assert(input.stats().pending == 32 && input.stats().overflows == 69);
-  for (unsigned i=0; i<4; ++i) input.dispatchReportCallback();
+  assert(input.stats().pending == 64 && input.stats().overflows == 37);
+  for (unsigned i=0; i<8; ++i) input.dispatchReportCallback();
   assert(!input.stats().pending && !delivered.back().buttons);
   input.onReport(1,0,press,1); assert(input.stats().rejected == 1 && !input.stats().pending);
   // A producer refilling during every callback cannot trap USBHost.task().

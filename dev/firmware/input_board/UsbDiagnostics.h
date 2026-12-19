@@ -6,13 +6,10 @@
 #include "UsbStall.h"
 
 // ESP32-S3 only. Sample from the TinyUSB task, then print a copy from loop().
-// Never print, abort transfers, acknowledge interrupts or read the RX pop/FIFO
-// registers here: diagnosis must leave a stalled controller untouched.
+// Sampling never pops the FIFO or acknowledges interrupts. Only the separate
+// retry path may restore the RX level interrupt after a confirmed fault.
 namespace pmusb {
 constexpr unsigned DeviceCount = CFG_TUH_DEVICE_MAX + CFG_TUH_HUB + 1;
-struct Channel {
-  uint32_t characteristics = 0, interrupts = 0, mask = 0, size = 0;
-};
 struct Hid {
   uint8_t address = 0, index = 0, number = 0, protocol = 0;
   bool ready = false;
@@ -21,18 +18,19 @@ struct Device {
   bool mounted = false, controlBusy = false;
   uint8_t hidCount = 0, parent = 0;
 };
-struct Snapshot {
+struct Snapshot : HostRegisters {
   uint32_t at = 0, samples = 0, frame = 0, frameChangedAt = 0;
   uint32_t events = 0, transfers = 0, deferred = 0, other = 0, transferChangedAt = 0;
-  uint32_t ahb = 0, status = 0, mask = 0, port = 0, clock = 0;
-  uint32_t channelStatus = 0, channelMask = 0, stackFreeBytes = 0;
+  uint32_t stackFreeBytes = 0, rxRetries = 0;
+  int hostCore = -1;
+  bool rxFault = false;
   uint32_t topology = 0, haltMask = 0, stallMs = 0;
   uint16_t hidUsed = 0;
   bool hidTruncated = false;
   Device devices[DeviceCount];
   Hid hid[CFG_TUH_HID];
-  Channel channels[ChannelCount];
 };
+static int initCore = -1;
 static uint32_t eventCount = 0, transferCount = 0, deferredCount = 0, otherCount = 0, topologyCount = 0;
 static Snapshot latest;
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
@@ -54,25 +52,15 @@ inline StallSample stalledChannels(const Snapshot &sample, const uint8_t (&busyH
   result.transfers = sample.transfers;
   result.topology = sample.topology;
 
-  constexpr uint32_t PortConnectedEnabled = (1u << 0) | (1u << 2);
-  constexpr uint32_t PortTransition = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 7) | (1u << 8);
-  if ((sample.port & PortConnectedEnabled) != PortConnectedEnabled || (sample.port & PortTransition) ||
-      sample.channelStatus || sample.hidTruncated) return result;
-
-  constexpr uint32_t EnabledAndDisabling = (1u << 31) | (1u << 30);
-  constexpr uint32_t HaltInterrupt = 1u << 1;
+  result.capture(sample);
+  // The original all-halted check still requires a hub, keyboard and mouse.
+  // A masked RX FIFO can also strand a partial set of channels or address 0.
+  if (!result.channelMask || result.haltMask != result.channelMask || sample.hidTruncated) return result;
   bool devicesWithHaltedIn[DeviceCount] = {};
   bool hubWithHaltedPoll[CFG_TUH_HUB] = {};
   for (unsigned i = 0; i < ChannelCount; ++i) {
     if (!(sample.channelMask & (1u << i))) continue;
-    const Channel &channel = sample.channels[i];
-    const uint32_t c = channel.characteristics;
-    // CHENA and CHDIS together request a halt. A normally pending/NAKing poll
-    // may pass through this state, but its halt interrupt lets the driver retry.
-    if ((c & EnabledAndDisabling) != EnabledAndDisabling || channel.interrupts || !(channel.mask & HaltInterrupt))
-      return result;
-    result.characteristics[i] = c;
-    result.sizes[i] = channel.size;
+    const uint32_t c = sample.channels[i].characteristics;
     const unsigned address = (c >> 22) & 0x7f;
     if (((c >> 18) & 3) != 3 || !(c & (1u << 15)) || !address || address >= DeviceCount) continue;
     devicesWithHaltedIn[address] = true;
@@ -91,9 +79,46 @@ inline StallSample stalledChannels(const Snapshot &sample, const uint8_t (&busyH
     const unsigned hub = parent - CFG_TUH_DEVICE_MAX - 1;
     if (hid.protocol == HID_ITF_PROTOCOL_KEYBOARD) protocols[hub] |= 1;
     if (hid.protocol == HID_ITF_PROTOCOL_MOUSE) protocols[hub] |= 2;
-    if (hubWithHaltedPoll[hub] && protocols[hub] == 3) result.channelMask = sample.channelMask;
+    if (hubWithHaltedPoll[hub] && protocols[hub] == 3) result.legacyStall = true;
   }
   return result;
+}
+
+inline void readRegisters(HostRegisters &regs) {
+  regs.ahb = USB_DWC.gahbcfg_reg.val;
+  regs.status = USB_DWC.gintsts_reg.val;
+  regs.mask = USB_DWC.gintmsk_reg.val;
+  regs.port = USB_DWC.hprt_reg.val;
+  regs.clock = USB_DWC.pcgcctl_reg.val;
+  regs.channelStatus = USB_DWC.haint_reg.val;
+  regs.channelMask = USB_DWC.haintmsk_reg.val;
+  for (unsigned i = 0; i < ChannelCount; ++i) {
+    const auto &channel = USB_DWC.host_chans[i];
+    regs.channels[i] = {channel.hcchar_reg.val, channel.hcint_reg.val,
+                        channel.hcintmsk_reg.val, channel.hctsiz_reg.val};
+  }
+}
+
+inline bool unchanged(uint32_t transfers, uint32_t topology) {
+  return transfers == __atomic_load_n(&transferCount, __ATOMIC_RELAXED) &&
+         topology == __atomic_load_n(&topologyCount, __ATOMIC_RELAXED);
+}
+
+inline bool restoreRxInterrupt(const StallSample &stall) {
+  if (xPortGetCoreID() != initCore) return false;
+  // The IRQ and worker share one core. Exclude the IRQ across the final
+  // snapshot and single-bit update. The ISR itself drains all queued data.
+  HostRegisters live;
+  StallSample current;
+  portENTER_CRITICAL(&mux);
+  readRegisters(live);
+  current.capture(live);
+  current.transfers = __atomic_load_n(&transferCount, __ATOMIC_RELAXED);
+  current.topology = __atomic_load_n(&topologyCount, __ATOMIC_RELAXED);
+  const bool retry = current.maskedRx && current.sameTransfers(stall);
+  if (retry) USB_DWC.gintmsk_reg.val = live.mask | RxLevel;
+  portEXIT_CRITICAL(&mux);
+  return retry;
 }
 
 inline void captureFromHostTask(const uint8_t (&busyHubEndpoints)[CFG_TUH_HUB]) {
@@ -101,7 +126,9 @@ inline void captureFromHostTask(const uint8_t (&busyHubEndpoints)[CFG_TUH_HUB]) 
   static uint32_t samples = 0, lastFrame = 0, frameChangedAt = 0;
   static uint32_t lastTransfers = 0, transferChangedAt = 0;
   static StallDetector detector;
+  static uint32_t rxRetries = 0;
   Snapshot sample;
+  sample.hostCore = xPortGetCoreID();
   sample.at = millis();
   sample.samples = ++samples;
   sample.events = __atomic_load_n(&eventCount, __ATOMIC_RELAXED);
@@ -116,19 +143,8 @@ inline void captureFromHostTask(const uint8_t (&busyHubEndpoints)[CFG_TUH_HUB]) 
   lastTransfers = sample.transfers;
   sample.frameChangedAt = frameChangedAt;
   sample.transferChangedAt = transferChangedAt;
-  sample.ahb = USB_DWC.gahbcfg_reg.val;
-  sample.status = USB_DWC.gintsts_reg.val;
-  sample.mask = USB_DWC.gintmsk_reg.val;
-  sample.port = USB_DWC.hprt_reg.val;
-  sample.clock = USB_DWC.pcgcctl_reg.val;
-  sample.channelStatus = USB_DWC.haint_reg.val;
-  sample.channelMask = USB_DWC.haintmsk_reg.val;
+  readRegisters(sample);
   sample.stackFreeBytes = uxTaskGetStackHighWaterMark(nullptr);
-  for (unsigned i = 0; i < ChannelCount; ++i) {
-    const auto &regs = USB_DWC.host_chans[i];
-    sample.channels[i] = {regs.hcchar_reg.val, regs.hcint_reg.val,
-                          regs.hcintmsk_reg.val, regs.hctsiz_reg.val};
-  }
   for (unsigned address = 1; address < DeviceCount; ++address) {
     auto &device = sample.devices[address];
     device.mounted = tuh_mounted(address);
@@ -153,8 +169,15 @@ inline void captureFromHostTask(const uint8_t (&busyHubEndpoints)[CFG_TUH_HUB]) 
     }
   }
   const StallSample stall = stalledChannels(sample, busyHubEndpoints);
-  sample.haltMask = stall.channelMask;
   sample.stallMs = detector.observe(stall);
+  sample.rxFault = detector.isRxFault();
+  sample.haltMask = sample.rxFault || stall.legacyStall ? stall.haltMask : 0;
+  if (detector.shouldRetry() && restoreRxInterrupt(stall)) {
+    detector.markRetried();
+    ++rxRetries;
+    sample.stallMs = 0; // Never restart on the same sample as a retry.
+  }
+  sample.rxRetries = rxRetries;
   portENTER_CRITICAL(&mux);
   latest = sample;
   portEXIT_CRITICAL(&mux);
@@ -167,16 +190,14 @@ inline Snapshot snapshot() {
   return copy;
 }
 
-inline uint32_t confirmedStall(uint32_t &haltMask) {
+inline uint32_t confirmedStall(uint32_t &haltMask, bool &rxFault) {
   portENTER_CRITICAL(&mux);
   const uint32_t duration = latest.stallMs, at = latest.at;
   const uint32_t transfers = latest.transfers, topology = latest.topology;
   haltMask = latest.haltMask;
+  rxFault = latest.rxFault;
   portEXIT_CRITICAL(&mux);
-  if (duration < StallMs || millis() - at > MaxSampleGapMs ||
-      transfers != __atomic_load_n(&transferCount, __ATOMIC_RELAXED) ||
-      topology != __atomic_load_n(&topologyCount, __ATOMIC_RELAXED)) return 0;
-  return duration;
+  return restartDue(duration, millis() - at, unchanged(transfers, topology)) ? duration : 0;
 }
 
 inline void printStatus(const Snapshot &sample) {
@@ -199,6 +220,8 @@ inline void printStatus(const Snapshot &sample) {
                 static_cast<unsigned long>(sample.channelMask));
   Serial.printf("PM1 USB_STALL halt_mask=%02lx stable_ms=%lu\n",
                 static_cast<unsigned long>(sample.haltMask), static_cast<unsigned long>(sample.stallMs));
+  Serial.printf("PM1 USB_RX init_core=%d host_core=%d blocked=%u unmask_attempts=%lu\n",
+                initCore, sample.hostCore, unsigned(sample.rxFault), static_cast<unsigned long>(sample.rxRetries));
   for (unsigned i = 0; i < ChannelCount; ++i) {
     const auto &channel = sample.channels[i];
     const uint32_t c = channel.characteristics;

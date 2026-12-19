@@ -1,8 +1,6 @@
 #pragma once
 #include "TouchHid.h"
 
-enum class OwnerType : uint8_t { None, Joystick, Camera, Cursor, Button, MouseDrag, Repeat, Macro, Tap, Remote };
-
 struct TouchOwner {
   uint32_t generation = 0;
   OwnerType type = OwnerType::None;
@@ -103,7 +101,10 @@ public:
     }
     // Preserve room for joystick and camera even while shared IDs cool.
     const uint8_t reserved = shared(type) ? (!byId(1) + !byId(2)) : 0;
-    if (!output.event(0, id, x, y, rotation, reserved)) { ++downRetries; return false; }
+    // Macro/repeat and multi-placement taps share logical IDs. Distinguish
+    // their actual bindings, but keep one identity across repeated presses.
+    const uint16_t actionKey = (uint16_t(type) << 8) | index;
+    if (!output.event(0, id, x, y, rotation, reserved, actionKey)) { ++downRetries; return false; }
     *empty = {o, id, false};
     const uint32_t elapsed = millis() - queue[pos].since;
     if (elapsed > maxWait) maxWait = elapsed;

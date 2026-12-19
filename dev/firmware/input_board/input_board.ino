@@ -27,17 +27,18 @@ bool hadAnyKeyboard = false, hadMouse = false;
 uint32_t keyboardReports = 0, mouseReports = 0;
 uint32_t keyboardSlotReports[KeyboardSlots] = {};
 
-constexpr char BuildVersion[] = "PM1 BUILD 1.3.13-no-abort";
+constexpr char BuildVersion[] = "PM1 BUILD 1.3.14-usb-rx";
 struct RecoveryRecord {
-  uint32_t signature, count, stallMs, haltMask;
+  uint32_t signature, count, stallMs, haltMask, rxFault;
 };
-constexpr uint32_t RecoverySignature = 0x504d5231;
+constexpr uint32_t RecoverySignature = 0x504d5232;
 RTC_NOINIT_ATTR static RecoveryRecord recovery;
 
 void printRecovery() {
   if (recovery.signature != RecoverySignature) return;
-  Serial.printf("PM1 USB_RECOVERY count=%lu reason=stuck_host_channels stable_ms=%lu halt_mask=%02lx\n",
-                static_cast<unsigned long>(recovery.count), static_cast<unsigned long>(recovery.stallMs),
+  Serial.printf("PM1 USB_RECOVERY count=%lu reason=%s stable_ms=%lu halt_mask=%02lx\n",
+                static_cast<unsigned long>(recovery.count), recovery.rxFault ? "rx_fifo_blocked" : "stuck_host_channels",
+                static_cast<unsigned long>(recovery.stallMs),
                 static_cast<unsigned long>(recovery.haltMask));
 }
 
@@ -45,6 +46,7 @@ struct UsbProbe {
   uint16_t vid, pid;
   uint8_t deviceClass, configsSeen, interfaces, upstreamHub, upstreamPort;
   bool seen;
+  pmhub::HidEndpoints endpoints;
 };
 // TinyUSB assigns hub addresses above the normal device address range.
 UsbProbe usbProbes[CFG_TUH_DEVICE_MAX + CFG_TUH_HUB + 1] = {};
@@ -70,6 +72,7 @@ extern "C" bool tuh_enum_descriptor_configuration_cb(uint8_t address, uint8_t,
   if (address < sizeof(usbProbes) / sizeof(usbProbes[0])) {
     ++usbProbes[address].configsSeen;
     usbProbes[address].interfaces = desc->bNumInterfaces;
+    usbProbes[address].endpoints.parse(desc);
   }
   return true;
 }
@@ -123,9 +126,9 @@ void reportStatus() {
     for (unsigned i = 0; i < usb.hidUsed; ++i) {
       const auto &hid = usb.hid[i];
       if (hid.address != address) continue;
-      Serial.printf("PM1 USB HID addr=%u index=%u number=%u protocol=%u ready=%u\n",
+      Serial.printf("PM1 USB HID addr=%u index=%u number=%u protocol=%u ready=%u in_ep=%02x\n",
                     unsigned(address), unsigned(hid.index), unsigned(hid.number),
-                    unsigned(hid.protocol), unsigned(hid.ready));
+                    unsigned(hid.protocol), unsigned(hid.ready), unsigned(probe.endpoints.input(hid.number)));
     }
   }
 }
@@ -137,13 +140,11 @@ void sendMouse(int16_t x, int16_t y) {
   pm::send(boardUart, pm::Mouse, msg, sizeof(msg));
 }
 
-// build_opt.h keeps USBHOST_HID_XFER_ABORT at 0. The v1.3.4 abort/re-arm path
-// can leave healthy DWC2 HID IN channels stuck in CHDIS; disabling it keeps
-// normal enumeration and hotplug stable. The 600 ms stall watchdog below
-// remains the last-resort fallback for a fully halted host channel.
+// Keep USBHOST_HID_XFER_ABORT disabled. Never cancel individual HID polls.
 void recoverStalledUsb() {
   uint32_t haltMask = 0;
-  const uint32_t stalledFor = pmusb::confirmedStall(haltMask);
+  bool rxFault = false;
+  const uint32_t stalledFor = pmusb::confirmedStall(haltMask, rxFault);
   if (!stalledFor) return;
 
   for (auto &state : keyboardStates) state = {};
@@ -155,7 +156,7 @@ void recoverStalledUsb() {
   boardUart.flush(true);
 
   const uint32_t count = recovery.signature == RecoverySignature ? recovery.count : 0;
-  recovery = {RecoverySignature, count + 1, stalledFor, haltMask};
+  recovery = {RecoverySignature, count + 1, stalledFor, haltMask, uint32_t(rxFault)};
   esp_restart();
 }
 
@@ -185,6 +186,8 @@ void onMouse(int16_t x, int16_t y, uint8_t buttons, int8_t wheel, void *) {
 
 void setup() {
   Serial.setRxBufferSize(2048);
+  // A full diagnostic dump is several KB. Queue it without blocking HID dispatch.
+  Serial.setTxBufferSize(8192);
   Serial.begin(pm::PcBaud);
   const esp_reset_reason_t reason = esp_reset_reason();
   if (reason == ESP_RST_POWERON || reason == ESP_RST_BROWNOUT) recovery = {};
@@ -201,6 +204,10 @@ void setup() {
   }
   mouse.registerWithHost();
   mouse.setReportCallback(onMouse, nullptr);
+  // begin() allocates the DWC2 interrupt here. Keep the worker on that CPU
+  // so updates to the interrupt mask cannot overlap across cores.
+  pmusb::initCore = xPortGetCoreID();
+  USBHost.setCore(pmusb::initCore);
   hostReady = USBHost.begin();
 }
 

@@ -14,8 +14,19 @@ bool hub_edpt_status_xfer(uint8_t addr) { assert(addr == 8); ++submissions; retu
 void usbh_defer_func(void (*cb)(void *), void *, bool isr) { assert(!isr && !queued); queued = cb; ++deferrals; }
 void pump(uint32_t now) { clockMs = now; assert(queued); auto cb = queued; queued = nullptr; cb(nullptr); }
 int main() {
+  const uint8_t composite[] = {
+    9,2,48,0,2,1,0,0x80,50,
+    9,4,0,0,2,3,1,2,0, 7,5,1,3,64,0,1, 7,5,0x81,3,64,0,1,
+    9,4,6,0,1,3,1,1,0, 7,5,0x83,3,64,0,1
+  };
+  pmhub::HidEndpoints endpoints;
+  endpoints.parse(reinterpret_cast<const tusb_desc_configuration_t *>(composite));
+  assert(endpoints.count == 2 && endpoints.input(0) == 0x81 && endpoints.input(6) == 0x83);
+  assert(!endpoints.input(1));
   const uint8_t descriptor[] = {9,2,25,0,1,1,0,0x80,50, 9,4,0,0,1,9,0,0,0, 7,5,0x81,3,1,0,12};
   auto config = reinterpret_cast<const tusb_desc_configuration_t *>(descriptor);
+  endpoints.parse(config);
+  assert(!endpoints.count);
   pmhub::observeConfiguration(1, config);
   assert(pmhub::hubs[0].endpoint == 0);
   pmhub::observeConfiguration(8, config);

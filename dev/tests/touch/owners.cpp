@@ -2,7 +2,7 @@
 
 void drain() {
   ready = true;
-  for (int i = 0; i < 100; ++i) { ++tick; assert(serviceContacts()); }
+  for (int i = 0; i < 250; ++i) { ++tick; assert(serviceContacts()); }
 }
 
 void hostScreen(uint8_t state, uint32_t session, uint16_t generation, uint16_t w, uint16_t h, uint8_t rotation) {
@@ -51,6 +51,9 @@ void isolation() {
   assert(!contacts.finish(other));
   assert(contacts.finish(first));
   assert(contacts.press(next, OwnerType::Macro, 3, 4, 20, 20));
+  assert(reports.size()==2);
+  tick += 5;
+  assert(contacts.poll() && reports.size()==3);
   assert(reports[1][0] == 0 && reports[1][1] == reports[0][1]);
   assert(reports[2][0] && reports[2][1] != reports[0][1]);
   assert(!contacts.finish(old) && !contacts.move(old, 30, 30));
@@ -83,7 +86,7 @@ void fullMapping() {
   updateButtons();
   assert(!actionDown[8] && !actionOwners[9] && !actionDown[10]);
   assert(contacts.poll());
-  tick += 29;
+  tick += 49;
   updateButtons();
   assert(!actionDown[8]);
   ++tick;
@@ -176,12 +179,12 @@ void reuseTiming() {
   assert(!retry());
   ready = true;
   assert(contacts.poll());
-  tick += 29;
+  tick += 49;
   assert(!retry());
   ++tick;
   assert(retry());
   assert(contacts.finish(wait));
-  puts("PASS all-up, blocked USB, split frame completion, 29/30 ms and timer wrap");
+  puts("PASS all-up, blocked USB, split frame completion, 49/50 ms and timer wrap");
 }
 
 void cancelDuringCooldown() {
@@ -196,6 +199,11 @@ void cancelDuringCooldown() {
   updateButtons();
   assert(actionOwners[0] && !actionDown[0]);
   assert(contacts.press(joy,OwnerType::Joystick,0,1,10,10));
+  assert(!contacts.press(view,OwnerType::Camera,0,2,20,20));
+  tick += 5;
+  assert(contacts.poll()); // both packets of the first button UP submitted
+  assert(contacts.poll()); // endpoint ready again
+  tick += 15;
   assert(contacts.press(view,OwnerType::Camera,0,2,20,20));
   keys[1] = 0;
   updateButtons();
@@ -210,6 +218,264 @@ void cancelDuringCooldown() {
   puts("PASS cooling shared slot preserves reservations and cancels released key");
 }
 
+void actionGap() {
+  clean();
+  // Keyboard only: swap ordinary bindings in a single input report.
+  profile.count = 2;
+  profile.actions[0] = {4,500,100,0,false};
+  profile.actions[1] = {5,900,200,0,false};
+  keys[1] = 4;
+  updateButtons();
+  assert(reports.size()==1 && reports[0][0]);
+  keys[1] = 5;
+  updateButtons();
+  assert(reports.size()==2 && !reports[1][0] && reports[1][1]==reports[0][1]);
+  tick += 4;
+  subTickUs = 999;
+  assert(contacts.poll() && reports.size()==2);
+  ++tick;
+  subTickUs = 0;
+  assert(contacts.poll() && reports.size()==3 && reports[2][0]);
+  assert(reportTimes[2]-reportTimes[1]==5 && reports[2][1]!=reports[1][1]);
+  assert(uint16_t(pm::u16(reports[2].data()+45)-pm::u16(reports[1].data()+45))==50);
+  keys[1] = 0;
+  updateButtons();
+  assert(reports.size()==4 && !reports.back()[0]); // own UP is immediate
+
+  clean();
+  TouchOwner a,b;
+  assert(contacts.press(a,OwnerType::Button,0,4,100,100));
+  assert(contacts.press(b,OwnerType::Button,1,5,200,200));
+  assert(contacts.poll() && reports.size()==2); // no DOWN to DOWN delay
+  ++tick;
+  assert(contacts.move(b,250,250) && reports.size()==3);
+  assert(contacts.finish(a) && reports.size()==3);
+  tick += 3;
+  assert(contacts.poll() && reports.size()==3);
+  ++tick;
+  assert(contacts.poll() && reports.size()==4);
+  assert(reportTimes[3]-reportTimes[1]==5);
+  assert(contacts.finish(b) && reports.size()==5); // no UP to UP delay
+  assert(!reports.back()[0] && reports.back()[2]==250);
+  puts("PASS keyboard swap, reverse order, 4999/5000 us, same-action UP, MOVE and chords");
+}
+
+void queuedGap() {
+  clean();
+  TouchOwner held[6], replacement;
+  for (int i=0;i<6;++i) assert(contacts.press(held[i],OwnerType::Button,i,4+i,10+i,11));
+  drain();
+  const auto before = reports.size();
+  ready = false;
+  assert(contacts.finish(held[0]));
+  assert(contacts.press(replacement,OwnerType::Button,6,10,45,46));
+  assert(contacts.finish(replacement)); // short tap retains both edges
+  tick += 80;
+  ready = true;
+  assert(contacts.poll() && reports.size()==before+2 && !reports.back()[47]);
+  ready = false;
+  tick += 80;
+  assert(contacts.poll() && reports.size()==before+2);
+  ready = true;
+  assert(contacts.poll() && reports.size()==before+2);
+  tick += 4;
+  assert(contacts.poll() && reports.size()==before+2);
+  ++tick;
+  assert(contacts.poll() && reports.size()==before+4);
+  assert(reports[before+2][47]==6 && !reports.back()[47]);
+  assert(reportTimes[before+2]==tick && reportTimes[before+3]==tick);
+  assert(contacts.poll() && reports.size()==before+6);
+  // Clear the connection while a new press is waiting on its gap.
+  assert(contacts.press(replacement,OwnerType::Button,7,11,60,60));
+  assert(reports.size()==before+6);
+  mounted = false;
+  assert(!serviceContacts());
+  mounted = true;
+  drain();
+  assert(reports.size()==before+6);
+  puts("PASS queued tap, split frame, USB completion starts gap and disconnect cancels waiting reports");
+}
+
+void delayedTapAndCamera() {
+  clean();
+  profile.count = 2;
+  for (int i=0;i<2;++i) {
+    profile.actions[i] = {9,uint16_t(300+i*800),400,0,true};
+    profile.actions[i].tapGap = {40,80};
+    enqueueTap(i);
+  }
+  ready = false;
+  updateDuplicateTaps();
+  tick += 100;
+  updateDuplicateTaps();
+  assert(tapDown && tapOwner && reports.empty());
+  ready = true;
+  assert(contacts.poll() && reports.size()==1);
+  tick += 9;
+  updateDuplicateTaps();
+  assert(tapOwner);
+  ++tick;
+  ready = false;
+  updateDuplicateTaps();
+  assert(tapDown && !tapOwner);
+  tick += 90;
+  profile.cameraStartLow = profile.cameraStartHigh = {17000,9000};
+  pending = {25,0};
+  lastCameraMotion = millis();
+  updateCamera();
+  assert(!camera && pending.x==25);
+  ready = true;
+  assert(contacts.poll() && reports.size()==2 && !reports.back()[0]);
+  updateDuplicateTaps();
+  assert(!tapDown && tapCount==1);
+  tick += 14;
+  subTickUs = 999;
+  updateCamera();
+  assert(!camera && reports.size()==2);
+  ++tick;
+  subTickUs = 0;
+  updateCamera();
+  assert(camera && reports.size()==3 && reportTimes[2]-reportTimes[1]==15);
+  ++tick;
+  updateCamera();
+  assert(viewPoint.x==17025 && reports.size()==4);
+  tick += 23;
+  updateDuplicateTaps();
+  assert(!tapDown);
+  ++tick;
+  updateDuplicateTaps();
+  assert(tapDown && tapOwner.index==1 && reportTimes.back()-reportTimes[1]==40);
+  assert(contacts.poll());
+  tick += 10;
+  updateDuplicateTaps();
+  assert(contacts.poll());
+  updateDuplicateTaps();
+  assert(!tapCount);
+  const auto before = reports.size();
+  ++tick;
+  pending = {30,0};
+  updateCamera();
+  assert(camera && viewPoint.x==17055 && reports.size()==before+1);
+  puts("PASS congested DOWN/UP, 10 ms hold, 14999/15000 us new camera, held camera MOVE, 40 ms after UP");
+}
+
+void traceCapture() {
+  clean();
+  auto &trace = touch.trace;
+  Serial.lines.clear();
+  assert(!trace.recording());
+  trace.command('A', Serial);
+  assert(trace.recording());
+  uint8_t mouse[5] = {1,0,0x80,0xff,0x7f};
+  packet(pm::Mouse,mouse,5);
+  TouchOwner owners[6];
+  ready = false;
+  const auto start = tick;
+  for (int i=0;i<6;++i) assert(contacts.press(owners[i],OwnerType::Button,i,4+i,30+i,80));
+  ++tick;
+  assert(contacts.move(owners[0],100,200));
+  assert(contacts.finish(owners[0]));
+  assert(Serial.lines.size()==1 && reports.empty());
+  drain();
+  assert(Serial.lines.size()==1);
+  trace.command('T',Serial);
+  assert(!trace.recording() && !strcmp(Serial.lines.back().data(),"PM2 TRACE BEGIN 9\n"));
+  Serial.space = 0;
+  trace.exportNext(Serial);
+  assert(Serial.lines.size()==2);
+  Serial.space = 128;
+  for (int i=0;i<10;i++) trace.exportNext(Serial);
+  assert(trace.recording() && Serial.lines.size()==12);
+  assert(strstr(Serial.lines[2].data(),",M,1,0,0,-32768,32767"));
+  assert(strstr(Serial.lines[3].data(),",4,0,30,80"));
+  assert(strstr(Serial.lines[8].data(),",4,5,35,80"));
+  assert(strstr(Serial.lines[9].data(),",V,") && strstr(Serial.lines[9].data(),",4,0,100,200"));
+  assert(strstr(Serial.lines[10].data(),",U,") && strstr(Serial.lines[10].data(),",4,0,100,200"));
+  assert(!strcmp(Serial.lines.back().data(),"PM2 TRACE END\n"));
+  Serial.lines.clear();
+  for (int i=0;i<4100;i++) trace.mouse(i,1,-2,0);
+  assert(Serial.lines.empty());
+  trace.command('T',Serial);
+  for (int i=0;i<4097;i++) trace.exportNext(Serial);
+  assert(Serial.lines.size()==4098 && !strcmp(Serial.lines[1].data(),"4,M,0,0,0,1,-2\n"));
+  assert(!strcmp(Serial.lines[4096].data(),"4099,M,0,0,0,1,-2\n"));
+  assert(tick==start+251);
+  trace.command('E',Serial);
+  assert(!trace.recording());
+  puts("PASS opt-in trace, signed mouse, submitted split snapshots, ring wrap, serial backpressure and stop");
+}
+
+void compareTraceReplay() {
+  auto run = [](bool capture) {
+    mounted = false;
+    assert(!serviceContacts());
+    tick = 10000;
+    clean();
+    Serial.lines.clear();
+    if (capture) touch.trace.command('A', Serial);
+    profile.width = 2800;
+    profile.height = 1968;
+    profile.center = {5591,25886};
+    profile.radius = .12f;
+    profile.motion.turnDuration = {90,130};
+    profile.motion.joyStartPercent = 30;
+    profile.motion.joyEndPercent = 12;
+    profile.motion.cameraIdle = {100,150};
+    profile.speedX = profile.speedY = .5f;
+    profile.cameraStartLow = profile.cameraStartHigh = {24175,9090};
+    touch.setRotation(1);
+    touch.setMoveIntervalMs(4);
+    profile.count = 6;
+    profile.actions[0] = {44,31783,25171,0,false};  // Space
+    profile.actions[1] = {0xa1,31552,28388,0,false}; // Shift
+    const uint16_t x[] = {12227,27072,12919,29542};
+    const uint16_t y[] = {12809,30622,10068,30652};
+    for (int i=0;i<4;i++)
+      profile.actions[i+2] = {9,x[i],y[i],0,true,{40,80}};
+    uint8_t chord[7] = {2,44};
+    packet(pm::Keyboard,chord,sizeof(chord));
+    const uint32_t base = tick;
+    for (unsigned n=0;n<4200;n++,tick++) {
+      if (n==30 || n==110 || n==280) {
+        chord[2] = n==30 ? 9 : 0;
+        chord[3] = n==30 ? 26 : 0;
+        if (n==280) chord[0]=chord[1]=0;
+        packet(pm::Keyboard,chord,sizeof(chord));
+      }
+      if (n>=98) {
+        uint8_t mouse[5] = {0,1,0,0,0};
+        packet(pm::Mouse,mouse,5);
+      }
+      assert(serviceContacts());
+      updateButtons();
+      updateDuplicateTaps();
+      updateJoystick();
+      updateCamera();
+      if (n==98) assert(!camera);
+      if (n==120) assert(camera);
+      if (n==280) assert(!tapCount && !joystick && camera);
+    }
+    assert(tick==base+4200 && reports.size()>1000);
+    assert(Serial.lines.size()==(capture ? 1 : 0));
+    if (capture) touch.trace.command('E',Serial);
+    touch.setRotation(0);
+    touch.setMoveIntervalMs(1);
+  };
+  run(false);
+  const auto noTrace = reports;
+  const auto noTraceTimes = reportTimes;
+  run(true);
+  assert(noTraceTimes==reportTimes && noTrace.size()==reports.size());
+  for (size_t i=0;i<reports.size();++i) {
+    // The simulated monotonic clock crosses epochs between runs.
+    assert(!memcmp(noTrace[i].data(),reports[i].data(),TouchFrame::ScanTimeOffset));
+    assert(noTrace[i][47]==reports[i][47]);
+    if (i) assert(uint16_t(pm::u16(noTrace[i].data()+45)-pm::u16(noTrace[0].data()+45)) ==
+                  uint16_t(pm::u16(reports[i].data()+45)-pm::u16(reports[0].data()+45)));
+  }
+  printf("PASS trace off/on: F x4, W, Space, Shift, 1000 Hz mouse, identical %zu HID reports and timing\n",reports.size());
+}
+
 void fastRepress() {
   clean();
   profile.count = 2;
@@ -222,9 +488,18 @@ void fastRepress() {
   updateButtons();
   updateDuplicateTaps();
   assert(tapDown);
-  ++tick;
+  assert(contacts.poll());
+  tick += 9;
+  subTickUs = 999;
   updateDuplicateTaps();
-  assert(!tapDown);
+  assert(tapDown && reports.size()==1);
+  ++tick;
+  subTickUs = 0;
+  updateDuplicateTaps();
+  assert(contacts.poll());
+  updateDuplicateTaps();
+  assert(!tapDown && reportTimes[1]-reportTimes[0]==10);
+  assert(contacts.poll());
   tick += 10;
   updateDuplicateTaps();
   assert(tapDown && reports.size()==3 && reports[0][1]!=reports[2][1]);
@@ -261,7 +536,11 @@ void automationAndTimeout() {
   tick += 14;
   updateAutomation();
   assert(!automation[0].running && automation[1].down);
-  tick += 14;
+  assert(reports.size()==2 && !reports.back()[0]);
+  tick += 5;
+  assert(contacts.poll() && reports.size()==3 && reports.back()[0]);
+  assert(reportTimes[2]-reportTimes[1]==5); // two macros share logical ID 64
+  tick += 9;
   updateAutomation();
   assert(!automation[1].running);
   drain();
@@ -413,9 +692,9 @@ void stress() {
       assert(contacts.finish(actions[k]));
       down[k] = false;
     } else if (down[k]) {
-      assert(contacts.move(actions[k],i%32000,22));
+      assert(contacts.move(actions[k],i%32000,100+k));
     } else {
-      down[k] = contacts.press(actions[k],OwnerType::Button,k,k+4,12,12);
+      down[k] = contacts.press(actions[k],OwnerType::Button,k,k+4,12,100+k);
     }
   }
   for (auto &o : actions) assert(contacts.finish(o));
@@ -423,6 +702,11 @@ void stress() {
   // Validate all USB frames, including continuation packets, in delivery order.
   uint32_t held = 0;
   uint32_t lifted = 0, lastUp[10] = {};
+  // Encode the binding in Y to reconstruct action identity independently
+  // from each physical ID, even in frames delayed by a busy endpoint.
+  uint32_t edgeAt[2][16] = {};
+  bool edgeSeen[2][16] = {};
+  int binding[10] = {};
   assert(reports.size() == reportTimes.size());
   for (size_t i=0;i<reports.size();) {
     const auto &first = reports[i];
@@ -439,8 +723,21 @@ void stress() {
       uint32_t bit = 1u << p[1];
       assert(!(seen & bit));
       seen |= bit;
+      const int action = pm::u16(p+4)-100;
+      assert(action>=0 && action<16 && p[0]<=1);
+      if (held & bit) assert(binding[p[1]]==action);
+      else binding[p[1]]=action;
+      if (!p[0] || !(held & bit)) {
+        const int edge = p[0];
+        for (int other=0;other<16;++other) {
+          if (action!=other && edgeSeen[!edge][other])
+            assert(reportTimes[i]-edgeAt[!edge][other]>=5);
+        }
+        edgeAt[edge][action] = reportTimes[i+(n>5)];
+        edgeSeen[edge][action] = true;
+      }
       if (p[0]) {
-        if (!(held & bit) && (lifted & bit)) assert(reportTimes[i] - lastUp[p[1]] >= 30);
+        if (!(held & bit) && (lifted & bit)) assert(reportTimes[i] - lastUp[p[1]] >= 50);
         next |= bit;
       } else {
         assert(held & bit);
@@ -453,7 +750,7 @@ void stress() {
     i += n>5 ? 2 : 1;
   }
   assert(!held);
-  printf("PASS 50000 touch operations, %zu USB reports, no lost releases\n", reports.size());
+  printf("PASS 50000 touch operations, %zu USB reports, 50 ms ID reuse, 5 ms cross-action gap, no lost releases\n", reports.size());
 }
 
 void tapIntervals() {
@@ -490,7 +787,10 @@ void tapIntervals() {
     assert(tapDown && tapOwner.index == i);
   };
   auto lift = []() {
-    ++tick;
+    assert(contacts.poll());
+    tick += 10;
+    updateDuplicateTaps();
+    assert(contacts.poll());
     updateDuplicateTaps();
     assert(!tapDown);
   };
@@ -667,7 +967,12 @@ int main() {
   fullMapping();
   congestion();
   reuseTiming();
+  actionGap();
+  queuedGap();
   cancelDuringCooldown();
+  delayedTapAndCamera();
+  traceCapture();
+  compareTraceReplay();
   fastRepress();
   automationAndTimeout();
   remoteAndCursor();

@@ -28,7 +28,13 @@ struct Stream {
   void write(const uint8_t*, size_t) {}
 };
 struct HardwareSerial : Stream {
+  int space = 128;
+  int availableForWrite() { return space; }
+  std::vector<std::array<char,128>> lines;
   void setRxBufferSize(int) {}
   template<class... T> void begin(T...) {}
-  template<class... T> void printf(T...) {}
+  template<class... T> void printf(const char *fmt,T... args) {
+    lines.emplace_back();
+    snprintf(lines.back().data(),128,fmt,args...);
+  }
 } Serial, Serial1;

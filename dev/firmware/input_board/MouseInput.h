@@ -11,7 +11,7 @@ class MouseInput : public USBHostHIDMouse {
   uint16_t descriptorSize = 0;
   uint32_t captured = 0;
   pm::MouseReportMap reportMap;
-  pm::InputQueue<pm::MouseReport, 32> queue;
+  pm::InputQueue<pm::MouseReport, 64> queue;
   pm::InputStats counters;
   USBHostHIDMouseReportCb callback = nullptr;
   void *callbackArg = nullptr;
@@ -89,14 +89,20 @@ public:
     memcpy(desc, descriptor, sizeof(desc));
     size = descriptorSize; total = captured;
     portEXIT_CRITICAL(&mux);
-    Serial.printf("PM1 MOUSE descriptor=");
-    for (uint16_t i = 0; i < size; ++i) Serial.printf("%02x", unsigned(desc[i]));
-    Serial.printf(" raw_reports=%lu\n", static_cast<unsigned long>(total));
+    char hex[2 * sizeof(desc) + 1];
+    auto encode = [&](const uint8_t *bytes, unsigned n) {
+      static constexpr char digits[] = "0123456789abcdef";
+      for (unsigned i = 0; i < n; ++i) {
+        hex[2*i] = digits[bytes[i] >> 4];
+        hex[2*i+1] = digits[bytes[i] & 15];
+      }
+      hex[2*n] = 0;
+      return hex;
+    };
+    Serial.printf("PM1 MOUSE descriptor=%s raw_reports=%lu\n", encode(desc, size), static_cast<unsigned long>(total));
     for (uint32_t n = total > 8 ? total - 8 : 0; n < total; ++n) {
       const Sample &sample = snapshot[n % 8];
-      Serial.printf("PM1 RAW ");
-      for (uint8_t i = 0; i < sample.length; ++i) Serial.printf("%02x", unsigned(sample.bytes[i]));
-      Serial.println();
+      Serial.printf("PM1 RAW %s\n", encode(sample.bytes, sample.length));
     }
   }
 };

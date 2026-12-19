@@ -5,6 +5,39 @@
 #include "UsbDiagnostics.h"
 
 namespace pmhub {
+// Diagnostic mapping only. Interface numbers can be sparse and are independent
+// of TinyUSB's global HID slot indices.
+struct HidEndpoints {
+  struct Entry { uint8_t number, ep; } entries[CFG_TUH_HID] = {};
+  unsigned count = 0;
+  void parse(const tusb_desc_configuration_t *config) {
+    count = 0;
+    const auto *bytes = reinterpret_cast<const uint8_t *>(config);
+    const uint16_t length = tu_le16toh(config->wTotalLength);
+    const tusb_desc_interface_t *itf = nullptr;
+    for (unsigned offset = config->bLength; offset + 2 <= length && count < CFG_TUH_HID;) {
+      const uint8_t size = bytes[offset], type = bytes[offset + 1];
+      if (size < 2 || offset + size > length) break;
+      if (type == TUSB_DESC_INTERFACE) {
+        itf = size >= sizeof(tusb_desc_interface_t) ?
+              reinterpret_cast<const tusb_desc_interface_t *>(bytes + offset) : nullptr;
+      } else if (itf && itf->bInterfaceClass == TUSB_CLASS_HID && !itf->bAlternateSetting &&
+                 type == TUSB_DESC_ENDPOINT && size >= sizeof(tusb_desc_endpoint_t)) {
+        const auto *ep = reinterpret_cast<const tusb_desc_endpoint_t *>(bytes + offset);
+        if ((ep->bEndpointAddress & 0x80) && ep->bmAttributes.xfer == TUSB_XFER_INTERRUPT) {
+          entries[count++] = {itf->bInterfaceNumber, ep->bEndpointAddress};
+          itf = nullptr;
+        }
+      }
+      offset += size;
+    }
+  }
+  uint8_t input(uint8_t number) const {
+    for (unsigned i = 0; i < count; ++i) if (entries[i].number == number) return entries[i].ep;
+    return 0;
+  }
+};
+
 // Hub interrupt polling can be left idle when a submission loses a host channel
 // during child enumeration. Retry idle endpoints on the TinyUSB task, keeping
 // an ordinary pending/NAKing transfer intact.

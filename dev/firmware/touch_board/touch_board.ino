@@ -217,7 +217,7 @@ void reportStatus() {
                 unsigned(!paused && cursorUsb.screen().width));
   cursorUsb.printStatus();
   Serial.printf("PM2 USB vid=%04X pid=%04X\n", unsigned(activeUsbPair >> 16), unsigned(activeUsbPair & 0xffff));
-  Serial.printf("PM2 OPTIONS build=1.5.1-touch-reuse joy_start=%u idle=%u-%u touch_ms=%u toggle=%u cursor_moves=%lu cursor_sent=%lu cursor_deferred=%lu\n",
+  Serial.printf("PM2 OPTIONS build=1.5.3-touch-trace joy_start=%u idle=%u-%u touch_ms=%u toggle=%u cursor_moves=%lu cursor_sent=%lu cursor_deferred=%lu\n",
                 unsigned(profile.motion.joyStartPercent), unsigned(profile.motion.cameraIdle.low),
                 unsigned(profile.motion.cameraIdle.high), unsigned(profile.touchIntervalMs), unsigned(profile.motion.toggle),
                 static_cast<unsigned long>(cursorMoves), static_cast<unsigned long>(cursorSends),
@@ -515,7 +515,7 @@ void updateDuplicateTaps() {
   if (!tapCount || tapCooldown) return;
   // Pin a request once it owns a queue ticket. Before then, other keys
   // can use ID 65 while this key is waiting for its configured interval.
-  if (!tapOwner) {
+  if (!tapOwner && !tapDown) {
     activeTap = 0;
     while (activeTap < tapCount && (tapQueue[activeTap].blocked ||
            int32_t(now - tapQueue[activeTap].due) < 0)) ++activeTap;
@@ -529,7 +529,10 @@ void updateDuplicateTaps() {
     tapDown = pressPoint(tapOwner, OwnerType::Tap, index, queuedTapId, dragPoint[index]);
     return;
   }
-  contacts.finish(tapOwner);
+  if (tapDown && tapOwner && !touch.tapHeldEnough()) return;
+  if (tapOwner) contacts.finish(tapOwner);
+  // Keep this queue entry pinned until the USB endpoint completes its UP.
+  if (tapDown && touch.tapOutstanding()) return;
   if (!tapDown) ++tapExpired;
   tapReleasedAt = now;
   tapCooldown = tapDown;
@@ -803,6 +806,8 @@ void packet(uint8_t type, const uint8_t *p, size_t n) {
           updateCursorInput(int16_t(pm::u16(p + 1)), int16_t(pm::u16(p + 3)), cursorLeft);
       } else if (!paused && mouseArmed && serviceContacts()) {
         const int16_t dx = int16_t(pm::u16(p + 1)), dy = int16_t(pm::u16(p + 3));
+        if ((dx || dy) && touch.trace.recording())
+          touch.trace.mouse(uint32_t(esp_timer_get_time()), dx, dy, mouseButtons);
         if (mouseDragHeld()) {
           pending = {};
           if (dx || dy) moveDragTouches(dx, dy);
@@ -859,14 +864,16 @@ void setup() {
   USB.PID(uint16_t(activeUsbPair));
   hid.begin();
   USB.productName("USB Touchscreen");
-  USB.firmwareVersion(0x0151);
+  USB.firmwareVersion(0x0153);
   USB.begin();
 }
 
 void loop() {
   diagnosticReader.read(Serial, [](uint8_t type, const uint8_t *, size_t n) {
     if (type == 'D' && !n) reportStatus();
+    else if (!n) touch.trace.command(type, Serial);
   });
+  touch.trace.exportNext(Serial);
   reader.read(boardUart, packet);
   configBluetooth.tick(saveBluetoothConfig);
   if (mode && millis() - lastLink >= pm::Timeout) setMode(0);
